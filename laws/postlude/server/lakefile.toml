@@ -1,0 +1,36 @@
+name = "ZeroconfServer"
+defaultTargets = ["ServerProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Zeroconf.ServerLawsTest/laws-Server"
+leanOptions = { linter.unusedVariables = false }
+roots = ["Erlang.program"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Zeroconf.ServerLawsTest/laws-Server"
+leanOptions = { linter.unusedVariables = false }
+roots = [
+  "Elixir.Zeroconf.Error",
+  "Elixir.Zeroconf.Codec.Rdata",
+  "Elixir.Zeroconf.Codec.Txt",
+  "Elixir.Zeroconf.Machine.Registry",
+  "Elixir.Zeroconf.ServerLawBackend",
+  "Elixir.Zeroconf.ServerLawCollector",
+  "Elixir.Zeroconf.Server",
+  "Elixir.Zeroconf.ServerLawReachClient",
+  "Elixir.Zeroconf.ServerLawOwnerClient",
+  "Elixir.Zeroconf.ServerLawSharedOwnerClient",
+  "Elixir.Zeroconf.ServerLawAllOpsClient",
+  "Elixir.Zeroconf.ServerLawEventDriver",
+  "Elixir.Zeroconf.ServerLawsTest",
+]
+
+[[lean_lib]]
+name = "ServerProofs"
+roots = ["ServerProofs"]

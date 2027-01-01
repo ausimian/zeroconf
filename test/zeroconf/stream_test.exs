@@ -1,0 +1,333 @@
+defmodule Zeroconf.StreamTest do
+  use ExUnit.Case, async: true
+
+  alias Zeroconf.{Error, Instance, Record, Server, Service}
+  alias Zeroconf.Stream, as: ZStream
+  alias Zeroconf.Test.MockBackend
+
+  defp start_server(backend_opts \\ [], extra_opts \\ []) do
+    opts =
+      Keyword.merge(
+        [
+          backend: MockBackend,
+          backend_opts: Keyword.put_new(backend_opts, :notify, self())
+        ],
+        extra_opts
+      )
+
+    {:ok, pid} = Server.start_link(opts)
+    assert_receive {:mock_backend, {:backend_init, _}}
+    pid
+  end
+
+  describe "resolve_host/3" do
+    test "is lazy and only calls watch_host when enumerated" do
+      server = start_server()
+      stream = ZStream.resolve_host(server, "myalias.local", timeout: 20)
+      refute_receive {:mock_backend, {:watch_host, _, _}}
+
+      assert [] == Enum.to_list(stream)
+      assert_receive {:mock_backend, {:watch_host, "myalias.local", _}}
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+    end
+
+    test "deduplicates addresses, filters by family, and cancels on :done" do
+      ip4_a = {192, 168, 1, 50}
+      ip4_b = {192, 168, 1, 51}
+      ip6 = {0xFE80, 0, 0, 0, 0, 0, 0, 1}
+
+      server =
+        start_server(
+          watch_host_events: [
+            {:address_added, ip4_a, 4},
+            {:address_added, ip4_a, 4},
+            {:address_added, ip6, 4},
+            :all_for_now,
+            {:address_removed, ip4_a, 4},
+            {:address_added, ip4_b, 4},
+            :done
+          ]
+        )
+
+      assert [ip4_a, ip6, ip4_b] ==
+               ZStream.resolve_host(server, "myalias.local", timeout: 500, family: :any)
+               |> Enum.to_list()
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+
+      assert [ip4_a, ip4_b] ==
+               ZStream.resolve_host(server, "myalias.local", timeout: 500, family: :inet)
+               |> Enum.to_list()
+
+      assert_receive {:mock_backend, {:backend_cancel, 2, 1}}
+
+      assert [ip6] ==
+               ZStream.resolve_host(server, "myalias.local", timeout: 500, family: :inet6)
+               |> Enum.to_list()
+
+      assert_receive {:mock_backend, {:backend_cancel, 3, 1}}
+    end
+
+    test "cancels immediately on early halt (Enum.take/2) and flushes queued messages" do
+      ip1 = {192, 168, 1, 10}
+      ip2 = {192, 168, 1, 11}
+      ip3 = {192, 168, 1, 12}
+
+      server =
+        start_server(
+          watch_host_events: [
+            {:address_added, ip1, 0},
+            {:address_added, ip2, 0},
+            {:address_added, ip3, 0}
+          ]
+        )
+
+      assert [^ip1] =
+               ZStream.resolve_host(server, "fast.local", timeout: 5_000)
+               |> Enum.take(1)
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+      refute_receive {:zeroconf, _, _}
+    end
+
+    test "yields empty list on timeout without raising and cleans up server state" do
+      server = start_server()
+
+      assert [] ==
+               ZStream.resolve_host(server, "silent.local", timeout: 25)
+               |> Enum.to_list()
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+
+      state = :sys.get_state(server)
+      assert map_size(state.registry.refs) == 0
+      assert map_size(state.registry.monitors) == 0
+    end
+
+    test "halts cleanly on backend error or server exit" do
+      server = start_server(watch_host_events: [{:error, Error.new(:disconnected)}])
+
+      assert [] ==
+               ZStream.resolve_host(server, "err.local", timeout: 5_000)
+               |> Enum.to_list()
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+
+      # Server stopping while stream is waiting halts promptly without waiting 5s
+      server2 = start_server()
+
+      task =
+        Task.async(fn ->
+          ZStream.resolve_host(server2, "slow.local", timeout: 5_000) |> Enum.to_list()
+        end)
+
+      assert_receive {:mock_backend, {:watch_host, "slow.local", _}}
+      assert :ok = GenServer.stop(server2, :normal)
+      assert [] == Task.await(task, 500)
+    end
+
+    test "resolves via registered server name and returns [] when name is not running" do
+      name = :"zeroconf_stream_named_#{System.unique_integer([:positive])}"
+      ip = {192, 168, 1, 77}
+      _pid = start_server([watch_host_events: [{:address_added, ip, 2}, :done]], name: name)
+
+      assert [^ip] =
+               ZStream.resolve_host(name, "named.local", timeout: 500)
+               |> Enum.to_list()
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+
+      unregistered = :"zeroconf_stream_missing_#{System.unique_integer([:positive])}"
+
+      assert [] ==
+               ZStream.resolve_host(unregistered, "named.local", timeout: 500) |> Enum.to_list()
+    end
+
+    test "raises %Zeroconf.Error{reason: :invalid_option} on invalid options without calling backend" do
+      server = start_server()
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.resolve_host(server, "host.local", timeout: -1)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.resolve_host(server, "host.local", timeout: "5000")
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.resolve_host(server, "host.local", family: :ipv4)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.resolve_host(server, "", timeout: 100)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.resolve_host(server, "host.local", interface_index: -1)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.resolve_host(server, "host.local", [{:timeout, 100} | :bad])
+      end
+
+      refute_receive {:mock_backend, {:watch_host, _, _}}
+      refute_receive {:mock_backend, {:backend_cancel, _, _}}
+    end
+  end
+
+  describe "resolve_service/3" do
+    test "resolves SRV/TXT metadata and attaches lazy addresses stream" do
+      ip = {10, 0, 0, 42}
+
+      server =
+        start_server(
+          resolve_service_result:
+            {:ok,
+             %Service{
+               name: "My App",
+               type: "_http._tcp",
+               domain: "local",
+               host: "myapp.local",
+               port: 4000,
+               txt: [{"version", "1"}],
+               interface_index: 3
+             }},
+          watch_host_events: [{:address_added, ip, 3}, :done]
+        )
+
+      inst = %Instance{name: "My App", type: "_http._tcp", domain: "local", interface_index: 3}
+
+      assert {:ok, %Service{host: "myapp.local", port: 4000} = service} =
+               ZStream.resolve_service(server, inst, timeout: 500, family: :inet)
+
+      # Host watch has not started until service.addresses is enumerated
+      refute_receive {:mock_backend, {:watch_host, _, _}}
+
+      assert [^ip] = Enum.take(service.addresses, 1)
+
+      assert_receive {:mock_backend,
+                      {:watch_host, "myapp.local", [family: :inet, interface_index: 3]}}
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+    end
+
+    test "returns empty addresses list when resolved host is nil" do
+      server =
+        start_server(
+          resolve_service_result:
+            {:ok, %Service{name: "NoHost", type: "_http._tcp", host: nil, port: 4000}}
+        )
+
+      inst = %Instance{name: "NoHost", type: "_http._tcp"}
+      assert {:ok, %Service{addresses: []}} = ZStream.resolve_service(server, inst)
+    end
+
+    test "propagates resolve_service_meta errors" do
+      err = Error.new(:timeout)
+      server = start_server(resolve_service_result: {:error, err})
+      inst = %Instance{name: "Slow", type: "_http._tcp"}
+      assert {:error, ^err} = ZStream.resolve_service(server, inst, timeout: 50)
+    end
+
+    test "supports named servers and multiple re-enumerations of service.addresses" do
+      name = :"zeroconf_service_named_#{System.unique_integer([:positive])}"
+      ip = {10, 0, 0, 88}
+
+      _pid =
+        start_server(
+          [
+            resolve_service_result:
+              {:ok,
+               %Service{
+                 name: "Named App",
+                 type: "_http._tcp",
+                 domain: "local",
+                 host: "named-app.local",
+                 port: 8080,
+                 interface_index: 2
+               }},
+            watch_host_events: [{:address_added, ip, 2}, :done]
+          ],
+          name: name
+        )
+
+      inst = %Instance{name: "Named App", type: "_http._tcp", domain: "local", interface_index: 2}
+      assert {:ok, %Service{} = service} = ZStream.resolve_service(name, inst, timeout: 500)
+
+      assert [^ip] = Enum.to_list(service.addresses)
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+
+      assert [^ip] = Enum.to_list(service.addresses)
+      assert_receive {:mock_backend, {:backend_cancel, 2, 1}}
+    end
+
+    test "returns {:error, %Zeroconf.Error{reason: :invalid_option}} on non-keyword opts" do
+      server = start_server()
+      inst = %Instance{name: "Web", type: "_http._tcp"}
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:opts, _}}} =
+               ZStream.resolve_service(server, inst, [{:timeout, 100} | :bad])
+    end
+  end
+
+  describe "query_record/4" do
+    test "deduplicates records across TTL refreshes, respects timeout, and cancels on halt" do
+      rec1 = %Record{name: "myalias.local", type: :txt, rdata: <<3, "a=1">>, ttl: 120}
+      rec1_refreshed = %Record{name: "myalias.local", type: :txt, rdata: <<3, "a=1">>, ttl: 115}
+      rec2 = %Record{name: "myalias.local", type: :txt, rdata: <<3, "b=2">>, ttl: 120}
+
+      server =
+        start_server(
+          watch_record_events: [
+            {:record_added, rec1},
+            {:record_added, rec1_refreshed},
+            {:record_removed, rec1},
+            {:record_added, rec2},
+            :done
+          ]
+        )
+
+      assert [^rec1, ^rec2] =
+               ZStream.query_record(server, "myalias.local", :txt, timeout: 500)
+               |> Enum.to_list()
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+
+      # Timeout yields [] without raising
+      silent = start_server()
+
+      assert [] ==
+               ZStream.query_record(silent, "missing.local", :txt, timeout: 25)
+               |> Enum.to_list()
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+    end
+
+    test "raises %Zeroconf.Error{reason: :invalid_option} on invalid options without calling backend" do
+      server = start_server()
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.query_record(server, "host.local", :bogus)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.query_record(server, "host.local", :txt, timeout: -5)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.query_record(server, "host.local", :txt, class: :bad)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.query_record(server, "", :txt)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.query_record(server, "host.local", :txt, [{:timeout, 100} | :bad])
+      end
+
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
+      refute_receive {:mock_backend, {:backend_cancel, _, _}}
+    end
+  end
+end

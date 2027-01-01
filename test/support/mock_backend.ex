@@ -1,0 +1,384 @@
+defmodule Zeroconf.Test.MockBackend do
+  @moduledoc false
+  @behaviour Zeroconf.Backend
+
+  alias Zeroconf.{Error, Instance, Record, Service}
+
+  @impl Zeroconf.Backend
+  def init(opts) do
+    case Keyword.get(opts, :init_error) do
+      nil ->
+        state = %{
+          notify: Keyword.get(opts, :notify),
+          next_id: 1,
+          active: MapSet.new(),
+          cancelled: [],
+          cancel_counts: %{},
+          records: %{},
+          services: %{},
+          opts: opts
+        }
+
+        notify(state, {:backend_init, opts})
+        {:ok, state}
+
+      err ->
+        {:error, err}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def register_service(opts, state) do
+    notify(state, {:register_service, opts})
+    name = Keyword.fetch!(opts, :name)
+    auto_rename = Keyword.get(opts, :auto_rename, false)
+    collide_names = Keyword.get(state.opts, :collide_names, [])
+
+    cond do
+      name in collide_names and not auto_rename ->
+        {:error, :collision, state}
+
+      Keyword.get(state.opts, :duplicate_handle, false) and MapSet.size(state.active) > 0 ->
+        dup_id = state.active |> MapSet.to_list() |> hd()
+        {:ok, dup_id, build_service(opts, name), state}
+
+      true ->
+        actual_name = if name in collide_names and auto_rename, do: "#{name} (2)", else: name
+        {id, next_state} = alloc_handle(state)
+        service = build_service(opts, actual_name)
+        next_state = put_in(next_state.services[id], service)
+        {:ok, id, service, next_state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def update_service_txt(handle, txt, state) do
+    notify(state, {:update_service_txt, handle, txt})
+
+    case Keyword.get(state.opts, :update_error) do
+      nil -> {:ok, state}
+      err -> {:error, err, state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def register_alias(hostname, ip, opts, state) do
+    notify(state, {:register_alias, hostname, ip, opts})
+    collide_hosts = Keyword.get(state.opts, :collide_hosts, [])
+
+    if hostname in collide_hosts and not Keyword.get(opts, :shared, false) do
+      {:error, :collision, state}
+    else
+      {id, next_state} = alloc_handle(state)
+      {:ok, id, next_state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def register_record(%Record{} = record, opts, state) do
+    notify(state, {:register_record, record, opts})
+    collide_records = Keyword.get(state.opts, :collide_records, [])
+
+    if record.name in collide_records and not Keyword.get(opts, :shared, false) do
+      {:error, :collision, state}
+    else
+      {id, next_state} = alloc_handle(state)
+      next_state = put_in(next_state.records[id], record)
+      {:ok, id, next_state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def update_record(handle, rdata, opts, state) do
+    notify(state, {:update_record, handle, rdata, opts})
+
+    case Keyword.get(state.opts, :update_error) do
+      nil -> {:ok, state}
+      err -> {:error, err, state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def browse_services(type, opts, state) do
+    notify(state, {:browse_services, type, opts})
+    {id, next_state} = alloc_handle(state)
+    notify(next_state, {:handle_allocated, :browse_services, id})
+    {:ok, id, next_state}
+  end
+
+  @impl Zeroconf.Backend
+  def browse_service_types(opts, state) do
+    notify(state, {:browse_service_types, opts})
+    {id, next_state} = alloc_handle(state)
+    notify(next_state, {:handle_allocated, :browse_service_types, id})
+    {:ok, id, next_state}
+  end
+
+  @impl Zeroconf.Backend
+  def browse_domains(opts, state) do
+    notify(state, {:browse_domains, opts})
+    {id, next_state} = alloc_handle(state)
+    notify(next_state, {:handle_allocated, :browse_domains, id})
+    {:ok, id, next_state}
+  end
+
+  @impl Zeroconf.Backend
+  def watch_record(name, rr_type, opts, state) do
+    notify(state, {:watch_record, name, rr_type, opts})
+
+    case Keyword.get(state.opts, :watch_record_error) do
+      nil ->
+        {id, next_state} = alloc_handle(state)
+        notify(next_state, {:handle_allocated, :watch_record, id, name, rr_type, opts})
+        maybe_schedule_script(state, :watch_record_events, id)
+        {:ok, id, next_state}
+
+      err ->
+        {:error, err, state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def resolve_service_meta(%Instance{} = instance, opts, state) do
+    notify(state, {:resolve_service_meta, instance, opts})
+
+    case Keyword.get(state.opts, :resolve_service_result) do
+      {:error, %Error{} = err} ->
+        {:error, err, state}
+
+      {:ok, %Service{} = service} ->
+        {:ok, service, state}
+
+      nil ->
+        service = %Service{
+          name: instance.name,
+          type: instance.type,
+          domain: instance.domain,
+          host: "#{instance.name}.local",
+          port: 4000,
+          txt: [{"version", "1"}],
+          interface_index: instance.interface_index
+        }
+
+        {:ok, service, state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def watch_host(hostname, opts, state) do
+    notify(state, {:watch_host, hostname, opts})
+
+    case Keyword.get(state.opts, :watch_host_error) do
+      nil ->
+        {id, next_state} = alloc_handle(state)
+        notify(next_state, {:handle_allocated, :watch_host, id, hostname, opts})
+        maybe_schedule_script(state, :watch_host_events, id)
+        {:ok, id, next_state}
+
+      err ->
+        {:error, err, state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def resolve_address(ip, opts, state) do
+    notify(state, {:resolve_address, ip, opts})
+
+    case Keyword.get(state.opts, :resolve_address_result) do
+      {:error, %Error{} = err} -> {:error, err, state}
+      {:ok, host} -> {:ok, host, state}
+      nil -> {:ok, "host.local", state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def cancel(handle, state) do
+    count = Map.get(state.cancel_counts, handle, 0) + 1
+
+    next_state = %{
+      state
+      | active: MapSet.delete(state.active, handle),
+        cancelled: [handle | state.cancelled],
+        cancel_counts: Map.put(state.cancel_counts, handle, count)
+    }
+
+    notify(next_state, {:backend_cancel, handle, count})
+    {:ok, next_state}
+  end
+
+  @impl Zeroconf.Backend
+  def handle_info({:mock_event, handle, payload}, state) do
+    {:ok, [{:event, handle, payload}], state}
+  end
+
+  def handle_info({:mock_events, events}, state) when is_list(events) do
+    {:ok, events, state}
+  end
+
+  def handle_info({:mock_stop, reason, events}, state) when is_list(events) do
+    {:stop, reason, events, state}
+  end
+
+  def handle_info({:DOWN, _mon, :process, _pid, _reason} = down_msg, state) do
+    notify(state, {:backend_down_forwarded, down_msg})
+    {:ok, [], state}
+  end
+
+  def handle_info(other, state) do
+    notify(state, {:backend_info, other})
+    {:ok, [], state}
+  end
+
+  @impl Zeroconf.Backend
+  def terminate(reason, state) do
+    notify(state, {:backend_terminate, reason})
+    :ok
+  end
+
+  @impl Zeroconf.Backend
+  def reconfirm_record(%Record{} = record, state) do
+    notify(state, {:reconfirm_record, record})
+
+    case Keyword.get(state.opts, :reconfirm_error) do
+      nil -> {:ok, state}
+      err -> {:error, err, state}
+    end
+  end
+
+  defp alloc_handle(state) do
+    id = state.next_id
+
+    next_state = %{
+      state
+      | next_id: id + 1,
+        active: MapSet.put(state.active, id)
+    }
+
+    {id, next_state}
+  end
+
+  defp build_service(opts, name) do
+    %Service{
+      name: name,
+      type: Keyword.fetch!(opts, :type),
+      domain: Keyword.get(opts, :domain, "local"),
+      subtypes: Keyword.get(opts, :subtypes, []),
+      host: Keyword.get(opts, :host),
+      port: Keyword.fetch!(opts, :port),
+      txt: Keyword.get(opts, :txt, []),
+      interface_index: Keyword.get(opts, :interface_index, 0)
+    }
+  end
+
+  defp maybe_schedule_script(state, key, id) do
+    case Keyword.get(state.opts, key) do
+      events when is_list(events) ->
+        Enum.each(events, fn
+          {:delay, ms, payload} ->
+            Process.send_after(self(), {:mock_event, id, payload}, ms)
+
+          payload ->
+            send(self(), {:mock_event, id, payload})
+        end)
+
+      _other ->
+        :ok
+    end
+  end
+
+  defp notify(%{notify: pid}, msg) when is_pid(pid) do
+    send(pid, {:mock_backend, msg})
+    :ok
+  end
+
+  defp notify(_state, _msg), do: :ok
+end
+
+defmodule Zeroconf.Test.MinimalBackend do
+  @moduledoc false
+  @behaviour Zeroconf.Backend
+
+  alias Zeroconf.{Instance, Record, Service}
+
+  @impl Zeroconf.Backend
+  def init(_opts), do: {:ok, %{next_id: 1}}
+
+  @impl Zeroconf.Backend
+  def register_service(opts, state) do
+    id = state.next_id
+
+    service = %Service{
+      name: Keyword.fetch!(opts, :name),
+      type: Keyword.fetch!(opts, :type),
+      port: Keyword.fetch!(opts, :port)
+    }
+
+    {:ok, id, service, %{state | next_id: id + 1}}
+  end
+
+  @impl Zeroconf.Backend
+  def update_service_txt(_handle, _txt, state), do: {:ok, state}
+
+  @impl Zeroconf.Backend
+  def register_alias(_hostname, _ip, _opts, state) do
+    id = state.next_id
+    {:ok, id, %{state | next_id: id + 1}}
+  end
+
+  @impl Zeroconf.Backend
+  def register_record(%Record{}, _opts, state) do
+    id = state.next_id
+    {:ok, id, %{state | next_id: id + 1}}
+  end
+
+  @impl Zeroconf.Backend
+  def update_record(_handle, _rdata, _opts, state), do: {:ok, state}
+
+  @impl Zeroconf.Backend
+  def browse_services(_type, _opts, state) do
+    id = state.next_id
+    {:ok, id, %{state | next_id: id + 1}}
+  end
+
+  @impl Zeroconf.Backend
+  def browse_service_types(_opts, state) do
+    id = state.next_id
+    {:ok, id, %{state | next_id: id + 1}}
+  end
+
+  @impl Zeroconf.Backend
+  def browse_domains(_opts, state) do
+    id = state.next_id
+    {:ok, id, %{state | next_id: id + 1}}
+  end
+
+  @impl Zeroconf.Backend
+  def watch_record(_name, _rr_type, _opts, state) do
+    id = state.next_id
+    {:ok, id, %{state | next_id: id + 1}}
+  end
+
+  @impl Zeroconf.Backend
+  def resolve_service_meta(%Instance{} = instance, _opts, state) do
+    {:ok, %Service{name: instance.name, type: instance.type, host: "minimal.local", port: 80},
+     state}
+  end
+
+  @impl Zeroconf.Backend
+  def watch_host(_hostname, _opts, state) do
+    id = state.next_id
+    {:ok, id, %{state | next_id: id + 1}}
+  end
+
+  @impl Zeroconf.Backend
+  def resolve_address(_ip, _opts, state), do: {:ok, "minimal.local", state}
+
+  @impl Zeroconf.Backend
+  def cancel(_handle, state), do: {:ok, state}
+
+  @impl Zeroconf.Backend
+  def handle_info(_msg, state), do: {:ok, [], state}
+
+  @impl Zeroconf.Backend
+  def terminate(_reason, _state), do: :ok
+end
