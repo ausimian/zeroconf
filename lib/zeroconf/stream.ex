@@ -83,8 +83,8 @@ defmodule Zeroconf.Stream do
 
     Stream.resource(
       fn ->
-        start_watch(server, timeout, fn target, watch_timeout ->
-          Server.watch_host(
+        start_watch(server, timeout, fn target, server_deadline ->
+          Server.watch_host_until(
             target,
             hostname,
             [
@@ -92,7 +92,7 @@ defmodule Zeroconf.Stream do
               interface_index: interface_index,
               owner: self()
             ],
-            watch_timeout
+            server_deadline
           )
         end)
       end,
@@ -129,8 +129,8 @@ defmodule Zeroconf.Stream do
 
     Stream.resource(
       fn ->
-        start_watch(server, timeout, fn target, watch_timeout ->
-          Server.watch_record(
+        start_watch(server, timeout, fn target, server_deadline ->
+          Server.watch_record_until(
             target,
             name,
             rr_type,
@@ -139,7 +139,7 @@ defmodule Zeroconf.Stream do
               interface_index: interface_index,
               owner: self()
             ],
-            watch_timeout
+            server_deadline
           )
         end)
       end,
@@ -159,9 +159,10 @@ defmodule Zeroconf.Stream do
     case GenServer.whereis(server) do
       target when is_pid(target) ->
         deadline = deadline_for(timeout)
+        server_deadline = server_deadline_for(deadline, timeout)
         mon = Process.monitor(target)
 
-        case start_watch_safe(target, remaining_ms(deadline), start_fun) do
+        case start_watch_safe(target, server_deadline, start_fun) do
           {:ok, ref} ->
             {:active, target, ref, mon, deadline, MapSet.new()}
 
@@ -284,6 +285,10 @@ defmodule Zeroconf.Stream do
       0 -> :ok
     end
   end
+
+  defp server_deadline_for(:infinity, _timeout), do: :infinity
+  defp server_deadline_for(deadline_ms, 0), do: {:monotonic, deadline_ms, true}
+  defp server_deadline_for(deadline_ms, _timeout), do: {:monotonic, deadline_ms, false}
 
   defp deadline_for(:infinity), do: :infinity
 

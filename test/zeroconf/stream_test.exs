@@ -350,5 +350,51 @@ defmodule Zeroconf.StreamTest do
       assert_receive {:mock_backend, {:pending_started, :watch_record, tok2, _}}
       assert_receive {:mock_backend, {:backend_cancel_pending, ^tok2, 1}}
     end
+
+    test "delayed dispatch while server is suspended does not leave an orphaned watch_host or watch_record handle" do
+      server = start_server(pending_ops: [:watch_host, :watch_record])
+
+      # Suspend the server, enumerate resolve_host(timeout: 20) until it returns [],
+      # then resume and verify no backend watch or registry entry is orphaned.
+      :sys.suspend(server)
+
+      host_task =
+        Task.async(fn ->
+          ZStream.resolve_host(server, "host.local", timeout: 20) |> Enum.to_list()
+        end)
+
+      assert [] == Task.await(host_task, 5_000)
+
+      rec_task =
+        Task.async(fn ->
+          ZStream.query_record(server, "host.local", :txt, timeout: 20) |> Enum.to_list()
+        end)
+
+      assert [] == Task.await(rec_task, 5_000)
+
+      :sys.resume(server)
+
+      # Sync with server and complete any pending watch if one had been started.
+      _ = :sys.get_state(server)
+
+      receive do
+        {:mock_backend, {:pending_started, _op, tok, _}} ->
+          send(server, {:mock_pending_reply, tok, {:handle, "/watch/late"}})
+          _ = :sys.get_state(server)
+      after
+        0 -> :ok
+      end
+
+      refute_receive {:mock_backend, {:pending_started, _, _, _}}
+      refute_receive {:mock_backend, {:handle_allocated, _, _}}
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+      assert state.pending == %{}
+      assert state.pending_monitors == %{}
+      assert state.provisional_handoffs == %{}
+      assert state.provisional_monitors == %{}
+    end
   end
 end

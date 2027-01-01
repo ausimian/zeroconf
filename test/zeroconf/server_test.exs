@@ -643,16 +643,29 @@ defmodule Zeroconf.ServerTest do
       send(server, {:mock_pending_reply, reconf_tok, :ok})
       assert :ok = Task.await(reconf_task, 1_000)
 
-      # 5. Late handle-carrying pending_reply for an unknown/retired token cancels handle immediately,
-      # including arbitrary binary handles.
-      send(server, {:mock_pending_reply, :retired_tok_1, {:service_registered, 201, svc}})
+      # 5. Late handle-carrying pending_reply for genuinely abandoned tokens cancels
+      # each handle once, including arbitrary binary handles.
+      assert {:error, %Error{reason: :timeout, detail: :register_service}} =
+               Server.register_service(
+                 server,
+                 [name: "LateSvc", type: "_http._tcp", port: 4002],
+                 20
+               )
+
+      assert_receive {:mock_backend, {:pending_started, :register_service, abandoned_svc_tok, _}}
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^abandoned_svc_tok, 1}}
+
+      send(server, {:mock_pending_reply, abandoned_svc_tok, {:service_registered, 201, svc}})
       assert_receive {:mock_backend, {:backend_cancel, 201, 1}}
 
-      send(server, {:mock_pending_reply, :retired_tok_2, {:handle, 202}})
-      assert_receive {:mock_backend, {:backend_cancel, 202, 1}}
+      assert {:error, %Error{reason: :timeout, detail: :register_alias}} =
+               Server.register_alias(server, "late.local", {192, 168, 1, 3}, [], 20)
 
-      send(server, {:mock_pending_reply, :retired_tok_3, {:handle, "/browse/123"}})
-      assert_receive {:mock_backend, {:backend_cancel, "/browse/123", 1}}
+      assert_receive {:mock_backend, {:pending_started, :register_alias, abandoned_alias_tok, _}}
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^abandoned_alias_tok, 1}}
+
+      send(server, {:mock_pending_reply, abandoned_alias_tok, {:handle, "/alias/123"}})
+      assert_receive {:mock_backend, {:backend_cancel, "/alias/123", 1}}
 
       # 6. Pending register_service whose explicit owner died before reply cancels handle immediately.
       {dead_owner, dead_mon} = spawn_monitor(fn -> :ok end)
@@ -755,6 +768,194 @@ defmodule Zeroconf.ServerTest do
       # Late binary handle reply after short timeout is cancelled immediately.
       send(server, {:mock_pending_reply, tok, {:handle, "/browse/late"}})
       assert_receive {:mock_backend, {:backend_cancel, "/browse/late", 1}}
+    end
+
+    test "duplicate pending completions never double-cancel handles (active, after explicit cancel, or after timeout/caller death)" do
+      server = start_server(pending_ops: [:browse_services])
+
+      # 1. Duplicate completion while active (0 extra cancels) and after explicit cancel (total == 1).
+      owner = self()
+
+      t_live =
+        Task.async(fn ->
+          Server.browse_services(server, "_http._tcp", [owner: owner], :infinity)
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok_live, _}}
+      send(server, {:mock_pending_reply, tok_live, {:handle, "/browse/live"}})
+      assert {:ok, ref} = Task.await(t_live, 1_000)
+
+      send(server, {:mock_pending_reply, tok_live, {:handle, "/browse/live"}})
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel, "/browse/live", _}}
+
+      assert :ok = Server.cancel(server, ref)
+      assert_receive {:mock_backend, {:backend_cancel, "/browse/live", 1}}
+
+      # Duplicate completion AFTER explicit cancel MUST NOT cancel again.
+      send(server, {:mock_pending_reply, tok_live, {:handle, "/browse/live"}})
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel, "/browse/live", _}}
+
+      # 2. Two identical late completions after timeout -> total cancels == 1.
+      assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+               Server.browse_services(server, "_http._tcp", [], 20)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok_timeout, _}}
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^tok_timeout, 1}}
+
+      send(server, {:mock_pending_reply, tok_timeout, {:handle, "/browse/dup-timeout"}})
+      send(server, {:mock_pending_reply, tok_timeout, {:handle, "/browse/dup-timeout"}})
+      assert_receive {:mock_backend, {:backend_cancel, "/browse/dup-timeout", 1}}
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel, "/browse/dup-timeout", _}}
+
+      # 3. Two identical late completions after caller death -> total cancels == 1.
+      caller =
+        spawn(fn -> Server.browse_services(server, "_http._tcp", [], :infinity) end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok_dead, _}}
+      Process.exit(caller, :kill)
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^tok_dead, 1}}
+
+      send(server, {:mock_pending_reply, tok_dead, {:handle, "/browse/dup-dead"}})
+      send(server, {:mock_pending_reply, tok_dead, {:handle, "/browse/dup-dead"}})
+      assert_receive {:mock_backend, {:backend_cancel, "/browse/dup-dead", 1}}
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel, "/browse/dup-dead", _}}
+
+      # 4. Unsolicited reply for a never-abandoned unknown token does not cancel.
+      send(server, {:mock_pending_reply, :never_seen_tok, {:handle, "/browse/unknown"}})
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel, "/browse/unknown", _}}
+    end
+
+    test "pending reply arriving after monotonic deadline expiry cancels handle once and returns :timeout" do
+      server = start_server(pending_ops: [:browse_services])
+
+      t = Task.async(fn -> Server.browse_services(server, "_http._tcp", [], 30) end)
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok, _}}
+
+      # Suspend the server before the 30ms deadline so the completion message is queued
+      # ahead of the timer expiration, then let the deadline pass before resuming.
+      :sys.suspend(server)
+      send(server, {:mock_pending_reply, tok, {:handle, "/browse/expired-reply"}})
+      Process.sleep(50)
+      :sys.resume(server)
+
+      assert {:error, %Error{reason: :timeout, detail: :browse_services}} = Task.await(t, 1_000)
+      assert_receive {:mock_backend, {:backend_cancel, "/browse/expired-reply", 1}}
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.pending == %{}
+    end
+
+    test "provisional handoff rolls back handle when distinct caller dies before ack and commits when caller acks then exits" do
+      live_owner = spawn(fn -> Process.sleep(:infinity) end)
+
+      # 1. Async caller != owner dies after receiving provisional handoff WITHOUT acking -> rollback.
+      async_server = start_server(pending_ops: [:browse_services])
+
+      {unacked_async_caller, async_mon} =
+        spawn_monitor(fn ->
+          {:zeroconf_handoff, _handoff_token, {:ok, _ref}} =
+            GenServer.call(
+              async_server,
+              {:with_deadline, :infinity, {:browse_services, "_http._tcp", [owner: live_owner]}},
+              :infinity
+            )
+
+          # Exit immediately without sending {:ack_handoff, handoff_token}.
+          :ok
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok1, _}}
+      send(async_server, {:mock_pending_reply, tok1, {:handle, "/browse/unacked-async"}})
+      assert_receive {:DOWN, ^async_mon, :process, ^unacked_async_caller, :normal}
+      assert_receive {:mock_backend, {:backend_cancel, "/browse/unacked-async", 1}}
+
+      async_state = :sys.get_state(async_server)
+      assert async_state.registry.refs == %{}
+      assert async_state.registry.monitors == %{}
+      assert async_state.provisional_handoffs == %{}
+      assert async_state.provisional_monitors == %{}
+
+      # 2. Sync caller != owner dies without acking -> rollback.
+      sync_server = start_server()
+
+      {unacked_sync_caller, sync_mon} =
+        spawn_monitor(fn ->
+          {:zeroconf_handoff, _handoff_token, {:ok, _ref}} =
+            GenServer.call(
+              sync_server,
+              {:with_deadline, :infinity, {:browse_services, "_http._tcp", [owner: live_owner]}},
+              :infinity
+            )
+
+          :ok
+        end)
+
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, sync_id}}
+      assert_receive {:DOWN, ^sync_mon, :process, ^unacked_sync_caller, :normal}
+      assert_receive {:mock_backend, {:backend_cancel, ^sync_id, 1}}
+
+      sync_state = :sys.get_state(sync_server)
+      assert sync_state.registry.refs == %{}
+      assert sync_state.registry.monitors == %{}
+      assert sync_state.provisional_handoffs == %{}
+      assert sync_state.provisional_monitors == %{}
+
+      # 3. Normal Server.browse_services/4 acks handoff before returning, so immediate caller exit
+      # keeps the handle alive under live_owner (both async and sync).
+      test_pid = self()
+
+      {acked_async_caller, acked_async_mon} =
+        spawn_monitor(fn ->
+          {:ok, ref} =
+            Server.browse_services(async_server, "_http._tcp", [owner: live_owner], :infinity)
+
+          send(test_pid, {:acked_async_ref, ref})
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok2, _}}
+      send(async_server, {:mock_pending_reply, tok2, {:handle, "/browse/acked-async"}})
+      assert_receive {:acked_async_ref, async_ref}
+      assert_receive {:DOWN, ^acked_async_mon, :process, ^acked_async_caller, :normal}
+
+      _ = :sys.get_state(async_server)
+      refute_receive {:mock_backend, {:backend_cancel, "/browse/acked-async", _}}
+
+      committed_async = :sys.get_state(async_server)
+      assert committed_async.provisional_handoffs == %{}
+      assert committed_async.provisional_monitors == %{}
+      assert Map.has_key?(committed_async.registry.refs, async_ref)
+      assert :ok = Server.cancel(async_server, async_ref)
+      assert_receive {:mock_backend, {:backend_cancel, "/browse/acked-async", 1}}
+
+      {acked_sync_caller, acked_sync_mon} =
+        spawn_monitor(fn ->
+          {:ok, ref} =
+            Server.browse_services(sync_server, "_http._tcp", [owner: live_owner], :infinity)
+
+          send(test_pid, {:acked_sync_ref, ref})
+        end)
+
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, sync_id2}}
+      assert_receive {:acked_sync_ref, sync_ref}
+      assert_receive {:DOWN, ^acked_sync_mon, :process, ^acked_sync_caller, :normal}
+
+      _ = :sys.get_state(sync_server)
+      refute_receive {:mock_backend, {:backend_cancel, ^sync_id2, _}}
+
+      committed_sync = :sys.get_state(sync_server)
+      assert committed_sync.provisional_handoffs == %{}
+      assert committed_sync.provisional_monitors == %{}
+      assert Map.has_key?(committed_sync.registry.refs, sync_ref)
+      assert :ok = Server.cancel(sync_server, sync_ref)
+      assert_receive {:mock_backend, {:backend_cancel, ^sync_id2, 1}}
+
+      Process.exit(live_owner, :kill)
     end
 
     test "handles timeout and caller death cleanly when backend omits optional cancel_pending/2" do

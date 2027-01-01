@@ -9,7 +9,10 @@ path = "../../../deps/lynx/Lean"
 name = "Erlang"
 srcDir = "../../../tmp/Zeroconf.ServerLawsTest/laws-Server"
 leanOptions = { linter.unusedVariables = false }
-roots = ["Erlang.program"]
+roots = [
+  "Erlang.erlang._cutoffs",
+  "Erlang.program",
+]
 
 [[lean_lib]]
 name = "Elixir"
@@ -28,6 +31,8 @@ roots = [
   "Elixir.Zeroconf.ServerLawSharedOwnerClient",
   "Elixir.Zeroconf.ServerLawAllOpsClient",
   "Elixir.Zeroconf.ServerLawEventDriver",
+  "Elixir.Zeroconf.ServerLawPendingClient",
+  "Elixir.Zeroconf.ServerLawPendingDriver",
   "Elixir.Zeroconf.ServerLawsTest",
 ]
 

@@ -39,14 +39,15 @@ private theorem concurrent_ok (v : Term) :
       cases hterm
       rfl)
 
-/-- For any `Zeroconf.Server` state (with arbitrary `pending`, `pending_monitors`,
-and `pending_order`) whose `registry.refs` map does not contain `ref`,
+/-- For any `Zeroconf.Server` state (with arbitrary pending, abandoned-pending,
+and provisional-handoff state) whose `registry.refs` map does not contain `ref`,
 `Zeroconf.Server.handle_call({:cancel, ref}, caller, state)` returns
 `{:reply, {:error, :not_found}, state}` with zero side effects and exact state
 preservation (no state mutation, no `backend.cancel/2` invocation). -/
 theorem handle_call_cancel_unknown_no_mutation
     (dispatcher : Dispatcher)
-    (backend backend_state pending pending_monitors pending_order : Term)
+    (backend backend_state pending pending_monitors pending_order
+      abandoned_pending abandoned_queue provisional_handoffs provisional_monitors : Term)
     (rEntries bEntries mEntries oEntries : List (Term × Term))
     (caller ref : Term)
     (h_none : Term.mapLookup rEntries ref = none) :
@@ -66,7 +67,11 @@ theorem handle_call_cancel_unknown_no_mutation
             ]),
           (.atom "pending", pending),
           (.atom "pending_monitors", pending_monitors),
-          (.atom "pending_order", pending_order)
+          (.atom "pending_order", pending_order),
+          (.atom "abandoned_pending", abandoned_pending),
+          (.atom "abandoned_queue", abandoned_queue),
+          (.atom "provisional_handoffs", provisional_handoffs),
+          (.atom "provisional_monitors", provisional_monitors)
         ]) =
       Result.ok
         (.tuple #[.atom "reply", .tuple #[.atom "error", .atom "not_found"],
@@ -84,7 +89,11 @@ theorem handle_call_cancel_unknown_no_mutation
               ]),
             (.atom "pending", pending),
             (.atom "pending_monitors", pending_monitors),
-            (.atom "pending_order", pending_order)
+            (.atom "pending_order", pending_order),
+            (.atom "abandoned_pending", abandoned_pending),
+            (.atom "abandoned_queue", abandoned_queue),
+            (.atom "provisional_handoffs", provisional_handoffs),
+            (.atom "provisional_monitors", provisional_monitors)
           ]]) := by
   have h_reg_cancel :
       Elixir.Zeroconf.Machine.Registry.«cancel/2»
@@ -127,7 +136,11 @@ theorem handle_call_cancel_unknown_no_mutation
             ]),
           (.atom "pending", pending),
           (.atom "pending_monitors", pending_monitors),
-          (.atom "pending_order", pending_order)
+          (.atom "pending_order", pending_order),
+          (.atom "abandoned_pending", abandoned_pending),
+          (.atom "abandoned_queue", abandoned_queue),
+          (.atom "provisional_handoffs", provisional_handoffs),
+          (.atom "provisional_monitors", provisional_monitors)
         ]) =
         [.atom "Elixir.Zeroconf.Server",
           .map [
@@ -145,18 +158,24 @@ theorem handle_call_cancel_unknown_no_mutation
 `cancel_unknown_returns_not_found_without_mutating_state`. -/
 theorem cancel_unknown_law
     (backend backend_state refs backend_refs monitors owners
-      pending pending_monitors pending_order caller ref : Term)
+      pending pending_monitors pending_order
+      abandoned_pending abandoned_queue provisional_handoffs provisional_monitors
+      caller ref : Term)
     (requires :
-      Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:requires/11»
+      Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:requires/15»
           backend backend_state refs backend_refs monitors owners
-          pending pending_monitors pending_order caller ref =
+          pending pending_monitors pending_order
+          abandoned_pending abandoned_queue provisional_handoffs provisional_monitors
+          caller ref =
         .ok Term.true) :
     ∃ depth : Nat,
       Lynx.concurrent
         (Lynx.apply
-          Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:ensures/11»
+          Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:ensures/15»
           Erlang.program.fun_table depth backend backend_state refs backend_refs monitors owners
-          pending pending_monitors pending_order caller ref)
+          pending pending_monitors pending_order
+          abandoned_pending abandoned_queue provisional_handoffs provisional_monitors
+          caller ref)
         (.ok Term.true) := by
   cases refs with
   | map rEntries =>
@@ -170,37 +189,41 @@ theorem cancel_unknown_law
             cases h_lk : Term.mapLookup rEntries ref with
             | none => rfl
             | some v =>
-              simp [Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:requires/11»,
+              simp [Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:requires/15»,
                 Lynx.Except.andAlso, Erlang.erlang.«is_map/1», Erlang.erlang.«is_map_key/2»,
                 Erlang.erlang.«not/1», h_lk, Term.true, Term.false] at requires
           refine ⟨1, ?_⟩
           have h_ens :
               Lynx.apply
-                Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:ensures/11»
+                Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:ensures/15»
                 Erlang.program.fun_table 1 backend backend_state
                 (.map rEntries) (.map bEntries) (.map mEntries) (.map oEntries)
-                pending pending_monitors pending_order caller ref =
+                pending pending_monitors pending_order
+                abandoned_pending abandoned_queue provisional_handoffs provisional_monitors
+                caller ref =
                 Result.ok Term.true := by
             simp only [Lynx.apply,
-              Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:ensures/11»,
+              Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:ensures/15»,
               pure_bind]
             rw [handle_call_cancel_unknown_no_mutation _ backend backend_state
-              pending pending_monitors pending_order rEntries bEntries mEntries oEntries
+              pending pending_monitors pending_order
+              abandoned_pending abandoned_queue provisional_handoffs provisional_monitors
+              rEntries bEntries mEntries oEntries
               caller ref h_none]
             simp [Erlang.erlang.«=:=/2», Term.true, Lynx.Result.ofExcept]
           rw [h_ens]
           exact concurrent_ok Term.true
         | _ =>
-          simp [Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:requires/11»,
+          simp [Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:requires/15»,
             Lynx.Except.andAlso, Erlang.erlang.«is_map/1», Term.true, Term.false] at requires
       | _ =>
-        simp [Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:requires/11»,
+        simp [Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:requires/15»,
           Lynx.Except.andAlso, Erlang.erlang.«is_map/1», Term.true, Term.false] at requires
     | _ =>
-      simp [Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:requires/11»,
+      simp [Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:requires/15»,
         Lynx.Except.andAlso, Erlang.erlang.«is_map/1», Term.true, Term.false] at requires
   | _ =>
-    simp [Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:requires/11»,
+    simp [Elixir.Zeroconf.ServerLawsTest.«cancel_unknown_returns_not_found_without_mutating_state:requires/15»,
       Lynx.Except.andAlso, Erlang.erlang.«is_map/1», Term.true, Term.false] at requires
 
 end ServerProofs

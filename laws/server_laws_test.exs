@@ -166,12 +166,13 @@ defmodule Zeroconf.ServerLawBackend do
 
         {:ok, [{:pending_reply, token, {:handle, handle}}], next_state}
 
-      mem?(state.pending_completed, token) and mem?(state.active, handle) ->
-        # Duplicate completion while handle is still active in the backend.
+      mem?(state.pending_completed, token) ->
+        # Unconditionally deliver duplicate completion, whether handle is still
+        # active OR already explicitly cancelled via Server.cancel/2.
         {:ok, [{:pending_reply, token, {:handle, handle}}], state}
 
       mem?(state.pending_cancelled, token) and not mem?(state.pending_late_sent, token) ->
-        # Single late completion arriving after cancel_pending/2 (allocates a handle that
+        # First late completion arriving after cancel_pending/2 (allocates a handle that
         # Zeroconf.Server must immediately cancel via backend.cancel/2).
         next_state = %{
           state
@@ -180,6 +181,11 @@ defmodule Zeroconf.ServerLawBackend do
         }
 
         {:ok, [{:pending_reply, token, {:handle, handle}}], next_state}
+
+      mem?(state.pending_cancelled, token) ->
+        # Second (duplicate) late completion after cancel_pending/2 — must NOT
+        # trigger a second backend.cancel/2.
+        {:ok, [{:pending_reply, token, {:handle, handle}}], state}
 
       true ->
         {:ok, [], state}
@@ -232,65 +238,75 @@ defmodule Zeroconf.ServerLawCollector do
   end
 
   @impl Lynx.Collector
-  def collect({:call, {:with_timeout, _timeout, inner}, reply, from}, history) do
-    collect({:call, inner, reply, from}, history)
+  def collect({:call, {:with_deadline, _deadline, inner}, reply, _from}, history) do
+    collect_call(inner, unwrap_handoff_reply(reply), history)
   end
 
-  def collect({:call, {:register_service, _opts}, {:ok, _ref, _svc}, _from}, history) do
-    %{history | registered: history.registered + 1}
+  def collect({:call, {:with_timeout, _timeout, inner}, reply, _from}, history) do
+    collect_call(inner, unwrap_handoff_reply(reply), history)
   end
 
-  def collect({:call, {:register_service, _opts}, {:error, :collision}, _from}, history) do
-    history
-  end
-
-  def collect({:call, {:register_alias, _host, _ip, _opts}, {:ok, _ref}, _from}, history) do
-    %{history | registered: history.registered + 1}
-  end
-
-  def collect({:call, {:register_record, _rec, _opts}, {:ok, _ref}, _from}, history) do
-    %{history | registered: history.registered + 1}
-  end
-
-  def collect({:call, {:browse_services, _type, _opts}, {:ok, _ref}, _from}, history) do
-    %{history | registered: history.registered + 1}
-  end
-
-  def collect({:call, {:browse_service_types, _opts}, {:ok, _ref}, _from}, history) do
-    %{history | registered: history.registered + 1}
-  end
-
-  def collect({:call, {:browse_domains, _opts}, {:ok, _ref}, _from}, history) do
-    %{history | registered: history.registered + 1}
-  end
-
-  def collect({:call, {:watch_record, _name, _rr_type, _opts}, {:ok, _ref}, _from}, history) do
-    %{history | registered: history.registered + 1}
-  end
-
-  def collect({:call, {:watch_host, _host, _opts}, {:ok, _ref}, _from}, history) do
-    %{history | registered: history.registered + 1}
-  end
-
-  def collect({:call, {:cancel, _ref}, :ok, _from}, history), do: history
-  def collect({:call, {:cancel, _ref}, {:error, :not_found}, _from}, history), do: history
-
-  def collect({:call, {:cancel, _ref}, _unexpected, _from}, history) do
-    %{history | bad_reply?: true}
-  end
-
-  def collect(
-        {:call, {:reconfirm_record, _rec}, {:error, %Error{reason: :unsupported}}, _from},
-        history
-      ) do
-    history
-  end
-
-  def collect({:call, {:reconfirm_record, _rec}, _unexpected, _from}, history) do
-    %{history | bad_reply?: true}
+  def collect({:call, inner, reply, _from}, history) do
+    collect_call(inner, unwrap_handoff_reply(reply), history)
   end
 
   def collect(_event, history), do: history
+
+  defp collect_call({:register_service, _opts}, {:ok, _ref, _svc}, history) do
+    %{history | registered: history.registered + 1}
+  end
+
+  defp collect_call({:register_service, _opts}, {:error, :collision}, history) do
+    history
+  end
+
+  defp collect_call({:register_alias, _host, _ip, _opts}, {:ok, _ref}, history) do
+    %{history | registered: history.registered + 1}
+  end
+
+  defp collect_call({:register_record, _rec, _opts}, {:ok, _ref}, history) do
+    %{history | registered: history.registered + 1}
+  end
+
+  defp collect_call({:browse_services, _type, _opts}, {:ok, _ref}, history) do
+    %{history | registered: history.registered + 1}
+  end
+
+  defp collect_call({:browse_service_types, _opts}, {:ok, _ref}, history) do
+    %{history | registered: history.registered + 1}
+  end
+
+  defp collect_call({:browse_domains, _opts}, {:ok, _ref}, history) do
+    %{history | registered: history.registered + 1}
+  end
+
+  defp collect_call({:watch_record, _name, _rr_type, _opts}, {:ok, _ref}, history) do
+    %{history | registered: history.registered + 1}
+  end
+
+  defp collect_call({:watch_host, _host, _opts}, {:ok, _ref}, history) do
+    %{history | registered: history.registered + 1}
+  end
+
+  defp collect_call({:cancel, _ref}, :ok, history), do: history
+  defp collect_call({:cancel, _ref}, {:error, :not_found}, history), do: history
+
+  defp collect_call({:cancel, _ref}, _unexpected, history) do
+    %{history | bad_reply?: true}
+  end
+
+  defp collect_call({:reconfirm_record, _rec}, {:error, %Error{reason: :unsupported}}, history) do
+    history
+  end
+
+  defp collect_call({:reconfirm_record, _rec}, _unexpected, history) do
+    %{history | bad_reply?: true}
+  end
+
+  defp collect_call(_call, _reply, history), do: history
+
+  defp unwrap_handoff_reply({:zeroconf_handoff, _token, reply}), do: reply
+  defp unwrap_handoff_reply(reply), do: reply
 end
 
 defmodule Zeroconf.ServerLawReachClient do
@@ -705,22 +721,17 @@ defmodule Zeroconf.ServerLawPendingDriver do
 
   @impl Lynx.Client
   def init(%{server: server}, _arg) do
-    %{server: server}
+    %{server: server, sent: 0}
   end
 
   @impl Lynx.Client
-  def turn(%{server: server} = state) do
+  def turn(%{server: server, sent: sent} = state) do
     choices do
-      :deliver_once ->
+      :deliver_once when sent < 2 ->
         :ok = ServerLawBackend.emit_pending_handle(server, 1, "/async/1")
-        {:stop, :normal, state}
+        {:ok, %{state | sent: sent + 1}}
 
-      :deliver_duplicate ->
-        :ok = ServerLawBackend.emit_pending_handle(server, 1, "/async/1")
-        :ok = ServerLawBackend.emit_pending_handle(server, 1, "/async/1")
-        {:stop, :normal, state}
-
-      :no_reply ->
+      :done ->
         {:stop, :normal, state}
     end
   end
@@ -761,6 +772,7 @@ defmodule Zeroconf.ServerLawsTest do
       map_size(reg.owners) == map_size(reg.monitors) and
       map_size(state.pending) == map_size(state.pending_monitors) and
       map_size(state.pending) == list_length(state.pending_order, 0) and
+      map_size(state.provisional_handoffs) == map_size(state.provisional_monitors) and
       map_size(reg.refs) == list_length(bs.active, 0) and
       bs.cancel_count <= history.registered
   end
@@ -776,7 +788,9 @@ defmodule Zeroconf.ServerLawsTest do
       map_size(reg.refs) == map_size(reg.backend_refs) and
       map_size(reg.owners) == map_size(reg.monitors) and
       map_size(state.pending) == map_size(state.pending_monitors) and
-      map_size(state.pending) == list_length(state.pending_order, 0)
+      map_size(state.pending) == list_length(state.pending_order, 0) and
+      map_size(state.provisional_handoffs) == map_size(state.provisional_monitors) and
+      bs.cancel_count <= 1
   end
 
   @doc false
@@ -793,6 +807,8 @@ defmodule Zeroconf.ServerLawsTest do
           map_size(state.pending) == 0 and
           map_size(state.pending_monitors) == 0 and
           state.pending_order == [] and
+          map_size(state.provisional_handoffs) == 0 and
+          map_size(state.provisional_monitors) == 0 and
           bs.active == [] and
           bs.pending_active == [] and
           not bs.double_cancel? and
@@ -819,11 +835,14 @@ defmodule Zeroconf.ServerLawsTest do
           map_size(state.pending) == 0 and
           map_size(state.pending_monitors) == 0 and
           state.pending_order == [] and
+          map_size(state.provisional_handoffs) == 0 and
+          map_size(state.provisional_monitors) == 0 and
           bs.active == [] and
           bs.pending_active == [] and
           not bs.double_cancel? and
           not bs.double_pending_cancel? and
-          not history.bad_reply?
+          not history.bad_reply? and
+          bs.cancel_count <= 1
 
       _other ->
         false
@@ -836,6 +855,8 @@ defmodule Zeroconf.ServerLawsTest do
 
   laws "Server" do
     postlude "postlude/server"
+
+    cutoff &:erlang.monotonic_time/1
 
     dynamic &ServerLawBackend.init/1
     dynamic &ServerLawBackend.register_service/2
@@ -869,6 +890,10 @@ defmodule Zeroconf.ServerLawsTest do
           pending,
           pending_monitors,
           pending_order,
+          abandoned_pending,
+          abandoned_queue,
+          provisional_handoffs,
+          provisional_monitors,
           caller,
           ref
         ),
@@ -890,14 +915,18 @@ defmodule Zeroconf.ServerLawsTest do
               registry: reg,
               pending: pending,
               pending_monitors: pending_monitors,
-              pending_order: pending_order
+              pending_order: pending_order,
+              abandoned_pending: abandoned_pending,
+              abandoned_queue: abandoned_queue,
+              provisional_handoffs: provisional_handoffs,
+              provisional_monitors: provisional_monitors
             }
 
             Server.handle_call({:cancel, ref}, caller, state) ===
               {:reply, {:error, :not_found}, state}
           ),
         proof: ~LEAN"""
-        exact ServerProofs.cancel_unknown_law backend backend_state refs backend_refs monitors owners pending pending_monitors pending_order caller ref requires
+        exact ServerProofs.cancel_unknown_law backend backend_state refs backend_refs monitors owners pending pending_monitors pending_order abandoned_pending abandoned_queue provisional_handoffs provisional_monitors caller ref requires
         """
 
     # Reachability, post-cancel suppression, unknown/duplicate cancel idempotency,
@@ -1002,7 +1031,8 @@ defmodule Zeroconf.ServerLawsTest do
       """
 
     # Asynchronous pending lifecycle across completion, duplicate completion on
-    # a live binary handle, finite deadline expiry, and late reply races.
+    # a live or already-cancelled binary handle, finite deadline expiry, and
+    # duplicate late reply races.
     server_law server_async_pending_timeout_and_duplicate_completion,
       servers: [
         server: {Server, @server_opts}
@@ -1011,7 +1041,7 @@ defmodule Zeroconf.ServerLawsTest do
         client: {ServerLawPendingClient, :timeout_or_complete},
         driver: {ServerLawPendingDriver, nil}
       ],
-      bound: [turns: 2, instances: 1],
+      bound: [turns: 3, instances: 1],
       history: {ServerLawCollector, nil},
       invariants: [
         server: pending_invariant?(state, history)
@@ -1025,7 +1055,7 @@ defmodule Zeroconf.ServerLawsTest do
       """
 
     # Caller crash racing with asynchronous pending handle completion and
-    # duplicate delivery. Proves dead callers never leak pending entries,
+    # duplicate late delivery. Proves dead callers never leak pending entries,
     # monitors, or orphaned binary handles, and never double-cancel.
     server_law server_async_pending_caller_crash_and_late_handle,
       servers: [
@@ -1035,7 +1065,7 @@ defmodule Zeroconf.ServerLawsTest do
         client: {ServerLawPendingClient, :caller_crash},
         driver: {ServerLawPendingDriver, nil}
       ],
-      bound: [turns: 2, instances: 1],
+      bound: [turns: 3, instances: 1],
       history: {ServerLawCollector, nil},
       invariants: [
         server: pending_invariant?(state, history)
