@@ -24,56 +24,46 @@ Assisted-By: Codex GPT-6
 
 ## Release notes
 
-This repository overrides the shared release-note convention until the first
-release of each package. **Do not create or update `RELEASE.md` for any of
-the Mix projects (`zeroconf`, `zeroconf_avahi`, `zeroconf_bonjour`) or at the
-repository root until after their initial release.**
+This repository overrides the shared release-note convention until its first
+release. **Do not create or update `RELEASE.md` until after the initial
+release.**
 
-- When preparing a package's first release, describe the API that actually
-  ships.
-- Resume tracking changes in that package's `RELEASE.md` relative to its
-  published version afterwards.
+- When preparing the first release, describe the API that actually ships.
+- Resume tracking changes in `RELEASE.md` relative to that published version
+  afterwards.
 
-## Monorepo structure
+## Repository boundaries
 
-This repository contains three independent sibling Mix projects (not a Mix
-umbrella):
+`zeroconf` is the core package of a three-repository family:
 
-- `zeroconf/` — core API, structs, pure codecs, `Zeroconf.Backend` behaviour,
-  and ownership server (zero runtime deps).
-- `zeroconf_avahi/` — Linux Avahi D-Bus backend using `rebus`.
-- `zeroconf_bonjour/` — macOS `mDNSResponder` `:socket` backend (with a
-  test-only C wire-format verification harness against `dnssd_ipc.h`).
+- `ausimian/zeroconf` (this repo) — core public API, structs, pure codecs,
+  `Zeroconf.Backend` behaviour, and ownership server (zero external runtime
+  dependencies).
+- `ausimian/zeroconf_avahi` — Linux Avahi D-Bus backend (`zeroconf` + `rebus`).
+- `ausimian/zeroconf_bonjour` — macOS `mDNSResponder` `:socket` backend
+  (`zeroconf`).
 
-Each Mix project maintains its own `mix.exs`, `mix.lock`, `.formatter.exs`,
-`.credo.exs`, `test/`, and `laws/` directories, following the conventions
-established in Cordial:
-
-- `mix precommit` runs in `:test` (`compile --warnings-as-errors`,
-  `format --check-formatted`, `credo --strict`, `test`).
-- Lean 4 proofs via Lynx live under `laws/` and run in a dedicated `:laws`
-  Mix environment via `mix test.laws` (and `mix laws.ide` for IDE `.olean`
-  generation).
-- `boundary` enforces strictly acyclic layer dependencies in `:test` and
-  `:laws`.
-- Production runtime code must remain pure Elixir/OTP with no NIFs. Any C
-  verification helper in `zeroconf_bonjour` must compile strictly under
-  `Mix.env() == :test` and be excluded from Hex `package[:files]`.
+Keep dependencies strictly one-way (`zeroconf_avahi` → `zeroconf`,
+`zeroconf_bonjour` → `zeroconf`). Never add compile-time dependencies or
+direct calls from `zeroconf` into backend modules; auto-detection dispatches
+purely at runtime via `Code.ensure_loaded?/1` and the `Zeroconf.Backend`
+behaviour.
 
 ## Development and verification
 
 - Work on a branch and open a pull request for changes to `main`. Use
   Conventional Commits with an imperative lowercase description and a
   subject of at most 72 characters.
-- Keep wire framing, codecs, and state machines pure. Keep dependencies
-  acyclic across layers. See [LYNX_PROOF_PLAN.md](LYNX_PROOF_PLAN.md) for
-  layer boundaries, [API_DESIGN.md](API_DESIGN.md) for public interfaces, and
-  [PLAN.md](PLAN.md) for phased delivery.
-- Run `mix precommit` in every affected Mix project before committing. It
-  checks formatting without rewriting files and runs ExUnit. Lynx laws run
-  separately.
+- Keep codecs and state machines pure. Keep dependencies acyclic across
+  layers (`boundary` enforces this in `:test` and `:laws`). See
+  [LYNX_PROOF_PLAN.md](LYNX_PROOF_PLAN.md) for layer boundaries and
+  [API_DESIGN.md](API_DESIGN.md) for public interfaces.
+- Run `mix precommit` before committing. It checks compilation with
+  warnings-as-errors, formatting without rewriting files, `credo --strict`,
+  and ExUnit. Lynx laws run separately.
 - When changing verified behaviour or layer dependencies, run the affected
-  laws or the full suite with `mix test.laws` inside that Mix project.
+  laws or the full suite with `mix test.laws`. For example, check layer
+  boundaries with `mix test.laws laws/layer_dependencies_laws_test.exs`.
 
 ## Worktree cleanup
 
@@ -90,9 +80,10 @@ files. Recheck the path and report any leftovers.
 
 ## Editing Elixir files with Synapse
 
-Synapse's lint check ignores a project's `.formatter.exs`. It rejects
+Synapse's lint check ignores this repository's `.formatter.exs`. It rejects
 correctly formatted calls to macros in `locals_without_parens`, such as
-`law` and `server_law`, with "File is not formatted" and rolls the write back.
+`law` and `server_law`, with "File is not formatted" and rolls the write
+back.
 
 - For `.ex` and `.exs` files, use `synapse_modify_files` with the
   `write_safely` action, `lint: false` and `auto_format: true`. Formatting
