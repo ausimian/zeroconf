@@ -10,6 +10,7 @@ defmodule Zeroconf.MixProject do
       version: @version,
       elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
+      test_ignore_filters: [~r/^test\/contract\//],
       compilers: extra_compilers(Mix.env()) ++ Mix.compilers(),
       boundary: [default: [check: [aliases: true]]],
       consolidate_protocols: Mix.env() != :test,
@@ -76,7 +77,8 @@ defmodule Zeroconf.MixProject do
     [
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url},
-      files: ~w(lib .formatter.exs mix.exs README.md API_DESIGN.md LYNX_PROOF_PLAN.md LICENSE.md)
+      files:
+        ~w(lib test/contract .formatter.exs mix.exs README.md API_DESIGN.md LYNX_PROOF_PLAN.md LICENSE.md)
     ]
   end
 
