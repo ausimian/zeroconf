@@ -396,5 +396,26 @@ defmodule Zeroconf.StreamTest do
       assert state.provisional_handoffs == %{}
       assert state.provisional_monitors == %{}
     end
+
+    test "slow synchronous watch_host and watch_record exceeding stream timeout cancel handle once and leave registry empty" do
+      server = start_server(sync_delay_ms: [watch_host: 100, watch_record: 100])
+
+      assert [] ==
+               ZStream.resolve_host(server, "slow-sync.local", timeout: 30) |> Enum.to_list()
+
+      assert_receive {:mock_backend, {:handle_allocated, :watch_host, host_id, _, _}}
+      assert_receive {:mock_backend, {:backend_cancel, ^host_id, 1}}
+
+      assert [] ==
+               ZStream.query_record(server, "slow-sync.local", :txt, timeout: 30)
+               |> Enum.to_list()
+
+      assert_receive {:mock_backend, {:handle_allocated, :watch_record, rec_id, _, _, _}}
+      assert_receive {:mock_backend, {:backend_cancel, ^rec_id, 1}}
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+    end
   end
 end

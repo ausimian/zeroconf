@@ -891,7 +891,6 @@ defmodule Zeroconf.ServerLawsTest do
           pending_monitors,
           pending_order,
           abandoned_pending,
-          abandoned_queue,
           provisional_handoffs,
           provisional_monitors,
           caller,
@@ -917,7 +916,6 @@ defmodule Zeroconf.ServerLawsTest do
               pending_monitors: pending_monitors,
               pending_order: pending_order,
               abandoned_pending: abandoned_pending,
-              abandoned_queue: abandoned_queue,
               provisional_handoffs: provisional_handoffs,
               provisional_monitors: provisional_monitors
             }
@@ -926,7 +924,7 @@ defmodule Zeroconf.ServerLawsTest do
               {:reply, {:error, :not_found}, state}
           ),
         proof: ~LEAN"""
-        exact ServerProofs.cancel_unknown_law backend backend_state refs backend_refs monitors owners pending pending_monitors pending_order abandoned_pending abandoned_queue provisional_handoffs provisional_monitors caller ref requires
+        exact ServerProofs.cancel_unknown_law backend backend_state refs backend_refs monitors owners pending pending_monitors pending_order abandoned_pending provisional_handoffs provisional_monitors caller ref requires
         """
 
     # Reachability, post-cancel suppression, unknown/duplicate cancel idempotency,

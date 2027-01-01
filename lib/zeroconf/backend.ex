@@ -85,6 +85,7 @@ defmodule Zeroconf.Backend do
   @type backend_event ::
           {:event, handle(), event()}
           | {:pending_reply, token(), pending_result()}
+          | {:pending_retired, token()}
 
   @doc """
   Initialises backend state with `opts` passed via `:backend_opts`.
@@ -246,13 +247,23 @@ defmodule Zeroconf.Backend do
   Invoked by `Zeroconf.Server` when the caller exits or the request deadline
   expires before a `{:pending_reply, token, result}` arrives. Implementations
   must treat unknown or already-completed tokens as idempotent no-ops.
+
+  Return values:
+
+    * `{:ok, state}` — cancellation was requested, and the backend may still
+      emit at most one late `{:pending_reply, token, result}` (which
+      `Zeroconf.Server` tracks until that late reply or `{:pending_retired, token}`
+      arrives).
+    * `{:retired, state}` — the backend guarantees `token` is fully retired and
+      will never emit a late handle-bearing `{:pending_reply, token, result}`
+      (allowing `Zeroconf.Server` to release tracking immediately).
   """
-  @callback cancel_pending(token(), state()) :: {:ok, state()}
+  @callback cancel_pending(token(), state()) :: {:ok, state()} | {:retired, state()}
 
   @doc """
   Handles an asynchronous message delivered to `Zeroconf.Server`, returning a
-  list of `{:event, handle, event}` and/or `{:pending_reply, token, result}`
-  tuples.
+  list of `{:event, handle, event}`, `{:pending_reply, token, result}`, and/or
+  `{:pending_retired, token}` tuples.
 
   Returning `{:stop, reason, events, state}` flushes `events`, fails any
   remaining pending callers with `{:error, %Zeroconf.Error{reason: :disconnected}}`,

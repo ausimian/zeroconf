@@ -42,6 +42,7 @@ defmodule Zeroconf.Test.MockBackend do
   end
 
   defp sync_register_service(opts, state) do
+    maybe_sync_delay(state, :register_service)
     name = Keyword.fetch!(opts, :name)
     auto_rename = Keyword.get(opts, :auto_rename, false)
     collide_names = Keyword.get(state.opts, :collide_names, [])
@@ -164,6 +165,8 @@ defmodule Zeroconf.Test.MockBackend do
     if pending_op?(state, :watch_record) do
       start_pending(state, :watch_record, {name, rr_type, opts})
     else
+      maybe_sync_delay(state, :watch_record)
+
       case Keyword.get(state.opts, :watch_record_error) do
         nil ->
           {id, next_state} = alloc_handle(state)
@@ -218,6 +221,8 @@ defmodule Zeroconf.Test.MockBackend do
     if pending_op?(state, :watch_host) do
       start_pending(state, :watch_host, {hostname, opts})
     else
+      maybe_sync_delay(state, :watch_host)
+
       case Keyword.get(state.opts, :watch_host_error) do
         nil ->
           {id, next_state} = alloc_handle(state)
@@ -272,7 +277,11 @@ defmodule Zeroconf.Test.MockBackend do
     }
 
     notify(next_state, {:backend_cancel_pending, token, count})
-    {:ok, next_state}
+
+    case Keyword.get(state.opts, :cancel_pending_status, :ok) do
+      :retired -> {:retired, next_state}
+      :ok -> {:ok, next_state}
+    end
   end
 
   @impl Zeroconf.Backend
@@ -282,6 +291,10 @@ defmodule Zeroconf.Test.MockBackend do
 
   def handle_info({:mock_pending_reply, token, result}, state) do
     {:ok, [{:pending_reply, token, result}], state}
+  end
+
+  def handle_info({:mock_pending_retired, token}, state) do
+    {:ok, [{:pending_retired, token}], state}
   end
 
   def handle_info({:mock_events, events}, state) when is_list(events) do
@@ -324,6 +337,22 @@ defmodule Zeroconf.Test.MockBackend do
 
   defp pending_op?(state, op) do
     op in Keyword.get(state.opts, :pending_ops, [])
+  end
+
+  defp maybe_sync_delay(state, op) do
+    case Keyword.get(state.opts, :sync_delay_ms) do
+      ms when is_integer(ms) and ms > 0 ->
+        Process.sleep(ms)
+
+      delays when is_list(delays) ->
+        case Keyword.get(delays, op) do
+          ms when is_integer(ms) and ms > 0 -> Process.sleep(ms)
+          _other -> :ok
+        end
+
+      _other ->
+        :ok
+    end
   end
 
   defp start_pending(state, op, info) do

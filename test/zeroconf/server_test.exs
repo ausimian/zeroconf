@@ -958,6 +958,141 @@ defmodule Zeroconf.ServerTest do
       Process.exit(live_owner, :kill)
     end
 
+    test "alternating caller death and late completion retains zero abandoned state across 5,000 iterations" do
+      server = start_server(pending_ops: [:browse_services])
+      iterations = 5_000
+
+      for i <- 1..iterations do
+        caller =
+          spawn(fn ->
+            Server.browse_services(server, "_http._tcp", [], :infinity)
+          end)
+
+        assert_receive {:mock_backend, {:pending_started, :browse_services, tok, _}}
+        Process.exit(caller, :kill)
+        assert_receive {:mock_backend, {:backend_cancel_pending, ^tok, 1}}
+
+        send(server, {:mock_pending_reply, tok, {:handle, {:late, i}}})
+        assert_receive {:mock_backend, {:backend_cancel, {:late, ^i}, 1}}
+      end
+
+      state = :sys.get_state(server)
+      assert state.pending == %{}
+      assert state.abandoned_pending == %{}
+      assert state.registry.refs == %{}
+      assert length(state.backend_state.cancelled) == iterations
+    end
+
+    test "abandoned_pending enforces admission limit without losing any late handle cancellation" do
+      {:ok, server} =
+        Server.start_link(
+          backend: MockBackend,
+          backend_opts: [pending_ops: [:browse_services]]
+        )
+
+      limit = 4_096
+
+      # Abandon exactly `limit` pending browse requests via caller death (without late replies).
+      callers =
+        for _ <- 1..limit do
+          spawn(fn -> Server.browse_services(server, "_http._tcp", [], :infinity) end)
+        end
+
+      wait_until(fn -> map_size(:sys.get_state(server).pending) == limit end, 400)
+      Enum.each(callers, &Process.exit(&1, :kill))
+      wait_until(fn -> map_size(:sys.get_state(server).abandoned_pending) == limit end, 400)
+
+      # Admission control rejects further handle-creating calls without invoking backend.
+      before_next_token = :sys.get_state(server).backend_state.next_token
+
+      assert {:error, %Error{reason: :invalid_state, detail: :abandoned_pending_limit}} =
+               Server.browse_services(server, "_http._tcp", [], 500)
+
+      assert {:error, %Error{reason: :invalid_state, detail: :abandoned_pending_limit}} =
+               Server.register_service(
+                 server,
+                 [name: "Blocked", type: "_http._tcp", port: 4000],
+                 500
+               )
+
+      assert :sys.get_state(server).backend_state.next_token == before_next_token
+
+      # Retire one token asynchronously via {:pending_retired, token} and cancel the rest via late replies.
+      [retired_tok | late_tokens] = Map.keys(:sys.get_state(server).abandoned_pending)
+      send(server, {:mock_pending_retired, retired_tok})
+
+      # Once below the limit, a new handle-creating request is admitted immediately.
+      owner = self()
+
+      admitted =
+        Task.async(fn ->
+          Server.browse_services(server, "_http._tcp", [owner: owner], :infinity)
+        end)
+
+      wait_until(fn -> map_size(:sys.get_state(server).pending) == 1 end, 200)
+      [admitted_tok] = Map.keys(:sys.get_state(server).pending)
+      send(server, {:mock_pending_reply, admitted_tok, {:handle, :admitted_handle}})
+      assert {:ok, admitted_ref} = Task.await(admitted, 1_000)
+
+      # Every single remaining abandoned token still cancels its late handle (0 lost cancels!).
+      for {tok, idx} <- Enum.with_index(late_tokens, 1) do
+        send(server, {:mock_pending_reply, tok, {:handle, {:late_handle, idx}}})
+      end
+
+      assert :ok = Server.cancel(server, admitted_ref)
+
+      final_state = :sys.get_state(server)
+      assert final_state.abandoned_pending == %{}
+      assert final_state.registry.refs == %{}
+      assert length(final_state.backend_state.cancelled) == limit
+    end
+
+    test "backend returning {:retired, state} from cancel_pending/2 does not accumulate abandoned_pending across 5,000 abandonments" do
+      server = start_server(pending_ops: [:browse_services], cancel_pending_status: :retired)
+      iterations = 5_000
+
+      for _ <- 1..iterations do
+        caller = spawn(fn -> Server.browse_services(server, "_http._tcp", [], :infinity) end)
+        assert_receive {:mock_backend, {:pending_started, :browse_services, tok, _}}
+        Process.exit(caller, :kill)
+        assert_receive {:mock_backend, {:backend_cancel_pending, ^tok, 1}}
+      end
+
+      state = :sys.get_state(server)
+      assert state.pending == %{}
+      assert state.abandoned_pending == %{}
+      assert length(state.backend_state.pending_cancelled) == iterations
+
+      # New handle-creating calls continue to be admitted normally.
+      owner = self()
+
+      t =
+        Task.async(fn ->
+          Server.browse_services(server, "_http._tcp", [owner: owner], :infinity)
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok, _}}
+      send(server, {:mock_pending_reply, tok, {:handle, :after_retired}})
+      assert {:ok, ref} = Task.await(t, 1_000)
+      assert :ok = Server.cancel(server, ref)
+    end
+
+    test "slow synchronous register_service exceeding deadline cancels handle once and returns :timeout" do
+      server = start_server(sync_delay_ms: [register_service: 80])
+
+      assert {:error, %Error{reason: :timeout, detail: :register_service}} =
+               Server.register_service(
+                 server,
+                 [name: "SlowSvc", type: "_http._tcp", port: 4000],
+                 25
+               )
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+    end
+
     test "handles timeout and caller death cleanly when backend omits optional cancel_pending/2" do
       defmodule PendingWithoutCancelBackend do
         @behaviour Zeroconf.Backend

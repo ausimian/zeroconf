@@ -74,7 +74,6 @@ defmodule Zeroconf.Server do
           pending_monitors: %{optional(reference()) => Backend.token()},
           pending_order: [Backend.token()],
           abandoned_pending: %{optional(Backend.token()) => true},
-          abandoned_queue: {[Backend.token()], [Backend.token()]},
           provisional_handoffs: %{optional(reference()) => provisional_handoff()},
           provisional_monitors: %{optional(reference()) => reference()}
         }
@@ -87,7 +86,6 @@ defmodule Zeroconf.Server do
     pending_monitors: %{},
     pending_order: [],
     abandoned_pending: %{},
-    abandoned_queue: {[], []},
     provisional_handoffs: %{},
     provisional_monitors: %{}
   ]
@@ -470,14 +468,10 @@ defmodule Zeroconf.Server do
          state
        )
        when is_list(opts) do
-    case parse_register_service_opts(opts, caller_pid) do
-      {:ok, owner, backend_opts} ->
-        if deadline_expired?(deadline) do
-          {:reply, {:error, Error.new(:timeout, :register_service)}, state}
-        else
-          dispatch_service_registration(state, from, owner, backend_opts, deadline, use_handoff?)
-        end
-
+    with {:ok, owner, backend_opts} <- parse_register_service_opts(opts, caller_pid),
+         :ok <- check_handle_admission(state, deadline, :register_service) do
+      dispatch_service_registration(state, from, owner, backend_opts, deadline, use_handoff?)
+    else
       {:error, err} ->
         {:reply, {:error, err}, state}
     end
@@ -514,20 +508,17 @@ defmodule Zeroconf.Server do
        when is_list(opts) do
     with :ok <- validate_non_empty_binary(hostname, :hostname),
          {:ok, _type, _rdata} <- Rdata.encode_ip(ip),
-         {:ok, owner, backend_opts} <- parse_register_alias_opts(opts, caller_pid) do
-      if deadline_expired?(deadline) do
-        {:reply, {:error, Error.new(:timeout, :register_alias)}, state}
-      else
-        dispatch_tracked_handle(
-          state,
-          from,
-          :register_alias,
-          owner,
-          deadline,
-          use_handoff?,
-          state.backend.register_alias(hostname, ip, backend_opts, state.backend_state)
-        )
-      end
+         {:ok, owner, backend_opts} <- parse_register_alias_opts(opts, caller_pid),
+         :ok <- check_handle_admission(state, deadline, :register_alias) do
+      dispatch_tracked_handle(
+        state,
+        from,
+        :register_alias,
+        owner,
+        deadline,
+        use_handoff?,
+        state.backend.register_alias(hostname, ip, backend_opts, state.backend_state)
+      )
     else
       {:error, err} ->
         {:reply, {:error, err}, state}
@@ -543,20 +534,17 @@ defmodule Zeroconf.Server do
        )
        when is_list(opts) do
     with :ok <- validate_record(record),
-         {:ok, owner, backend_opts} <- parse_register_record_opts(opts, caller_pid) do
-      if deadline_expired?(deadline) do
-        {:reply, {:error, Error.new(:timeout, :register_record)}, state}
-      else
-        dispatch_tracked_handle(
-          state,
-          from,
-          :register_record,
-          owner,
-          deadline,
-          use_handoff?,
-          state.backend.register_record(record, backend_opts, state.backend_state)
-        )
-      end
+         {:ok, owner, backend_opts} <- parse_register_record_opts(opts, caller_pid),
+         :ok <- check_handle_admission(state, deadline, :register_record) do
+      dispatch_tracked_handle(
+        state,
+        from,
+        :register_record,
+        owner,
+        deadline,
+        use_handoff?,
+        state.backend.register_record(record, backend_opts, state.backend_state)
+      )
     else
       {:error, err} ->
         {:reply, {:error, err}, state}
@@ -595,20 +583,17 @@ defmodule Zeroconf.Server do
        )
        when is_list(opts) do
     with :ok <- validate_non_empty_binary(type, :type),
-         {:ok, owner, backend_opts} <- parse_browse_domain_if_opts(opts, caller_pid) do
-      if deadline_expired?(deadline) do
-        {:reply, {:error, Error.new(:timeout, :browse_services)}, state}
-      else
-        dispatch_tracked_handle(
-          state,
-          from,
-          :browse_services,
-          owner,
-          deadline,
-          use_handoff?,
-          state.backend.browse_services(type, backend_opts, state.backend_state)
-        )
-      end
+         {:ok, owner, backend_opts} <- parse_browse_domain_if_opts(opts, caller_pid),
+         :ok <- check_handle_admission(state, deadline, :browse_services) do
+      dispatch_tracked_handle(
+        state,
+        from,
+        :browse_services,
+        owner,
+        deadline,
+        use_handoff?,
+        state.backend.browse_services(type, backend_opts, state.backend_state)
+      )
     else
       {:error, err} ->
         {:reply, {:error, err}, state}
@@ -623,22 +608,18 @@ defmodule Zeroconf.Server do
          state
        )
        when is_list(opts) do
-    case parse_browse_domain_if_opts(opts, caller_pid) do
-      {:ok, owner, backend_opts} ->
-        if deadline_expired?(deadline) do
-          {:reply, {:error, Error.new(:timeout, :browse_service_types)}, state}
-        else
-          dispatch_tracked_handle(
-            state,
-            from,
-            :browse_service_types,
-            owner,
-            deadline,
-            use_handoff?,
-            state.backend.browse_service_types(backend_opts, state.backend_state)
-          )
-        end
-
+    with {:ok, owner, backend_opts} <- parse_browse_domain_if_opts(opts, caller_pid),
+         :ok <- check_handle_admission(state, deadline, :browse_service_types) do
+      dispatch_tracked_handle(
+        state,
+        from,
+        :browse_service_types,
+        owner,
+        deadline,
+        use_handoff?,
+        state.backend.browse_service_types(backend_opts, state.backend_state)
+      )
+    else
       {:error, err} ->
         {:reply, {:error, err}, state}
     end
@@ -652,22 +633,18 @@ defmodule Zeroconf.Server do
          state
        )
        when is_list(opts) do
-    case parse_browse_domains_opts(opts, caller_pid) do
-      {:ok, owner, backend_opts} ->
-        if deadline_expired?(deadline) do
-          {:reply, {:error, Error.new(:timeout, :browse_domains)}, state}
-        else
-          dispatch_tracked_handle(
-            state,
-            from,
-            :browse_domains,
-            owner,
-            deadline,
-            use_handoff?,
-            state.backend.browse_domains(backend_opts, state.backend_state)
-          )
-        end
-
+    with {:ok, owner, backend_opts} <- parse_browse_domains_opts(opts, caller_pid),
+         :ok <- check_handle_admission(state, deadline, :browse_domains) do
+      dispatch_tracked_handle(
+        state,
+        from,
+        :browse_domains,
+        owner,
+        deadline,
+        use_handoff?,
+        state.backend.browse_domains(backend_opts, state.backend_state)
+      )
+    else
       {:error, err} ->
         {:reply, {:error, err}, state}
     end
@@ -683,20 +660,17 @@ defmodule Zeroconf.Server do
        when is_list(opts) do
     with :ok <- validate_non_empty_binary(name, :name),
          :ok <- validate_rr_type(rr_type),
-         {:ok, owner, backend_opts} <- parse_watch_record_opts(opts, caller_pid) do
-      if deadline_expired?(deadline) do
-        {:reply, {:error, Error.new(:timeout, :watch_record)}, state}
-      else
-        dispatch_tracked_handle(
-          state,
-          from,
-          :watch_record,
-          owner,
-          deadline,
-          use_handoff?,
-          state.backend.watch_record(name, rr_type, backend_opts, state.backend_state)
-        )
-      end
+         {:ok, owner, backend_opts} <- parse_watch_record_opts(opts, caller_pid),
+         :ok <- check_handle_admission(state, deadline, :watch_record) do
+      dispatch_tracked_handle(
+        state,
+        from,
+        :watch_record,
+        owner,
+        deadline,
+        use_handoff?,
+        state.backend.watch_record(name, rr_type, backend_opts, state.backend_state)
+      )
     else
       {:error, err} ->
         {:reply, {:error, err}, state}
@@ -712,20 +686,17 @@ defmodule Zeroconf.Server do
        )
        when is_list(opts) do
     with :ok <- validate_non_empty_binary(hostname, :hostname),
-         {:ok, owner, backend_opts} <- parse_watch_host_opts(opts, caller_pid) do
-      if deadline_expired?(deadline) do
-        {:reply, {:error, Error.new(:timeout, :watch_host)}, state}
-      else
-        dispatch_tracked_handle(
-          state,
-          from,
-          :watch_host,
-          owner,
-          deadline,
-          use_handoff?,
-          state.backend.watch_host(hostname, backend_opts, state.backend_state)
-        )
-      end
+         {:ok, owner, backend_opts} <- parse_watch_host_opts(opts, caller_pid),
+         :ok <- check_handle_admission(state, deadline, :watch_host) do
+      dispatch_tracked_handle(
+        state,
+        from,
+        :watch_host,
+        owner,
+        deadline,
+        use_handoff?,
+        state.backend.watch_host(hostname, backend_opts, state.backend_state)
+      )
     else
       {:error, err} ->
         {:reply, {:error, err}, state}
@@ -824,13 +795,9 @@ defmodule Zeroconf.Server do
       {:ok, %{id: ^pending_id}} ->
         {:ok, entry, next_state} = take_pending(state, token)
         Process.demonitor(entry.mon_ref, [:flush])
-        abandoned_state = record_abandoned_pending(next_state, token, entry.kind)
-
-        next_bs =
-          cancel_pending_backend(abandoned_state.backend, token, abandoned_state.backend_state)
-
+        final_state = retire_abandoned_pending(next_state, token, entry.kind)
         GenServer.reply(entry.from, {:error, Error.new(:timeout, entry.op)})
-        {:noreply, %{abandoned_state | backend_state: next_bs}}
+        {:noreply, final_state}
 
       _other ->
         {:noreply, state}
@@ -864,14 +831,32 @@ defmodule Zeroconf.Server do
   # Ownership & routing helpers (plain recursion; no Enum/Keyword dispatch)
   # ---------------------------------------------------------------------------
 
+  defp check_handle_admission(state, deadline, op) do
+    cond do
+      deadline_expired?(deadline) ->
+        {:error, Error.new(:timeout, op)}
+
+      map_size(state.abandoned_pending) >= @max_abandoned_pending ->
+        {:error, Error.new(:invalid_state, :abandoned_pending_limit)}
+
+      true ->
+        :ok
+    end
+  end
+
   defp dispatch_service_registration(state, from, owner, backend_opts, deadline, use_handoff?) do
     case state.backend.register_service(backend_opts, state.backend_state) do
       {:ok, backend_ref, %Service{} = service, next_bs} ->
-        next_state = %{state | backend_state: next_bs}
-
-        reply_sync_handle(next_state, from, owner, backend_ref, use_handoff?, fn ref ->
-          {:ok, ref, service}
-        end)
+        finish_sync_handle(
+          %{state | backend_state: next_bs},
+          from,
+          :register_service,
+          owner,
+          backend_ref,
+          deadline,
+          use_handoff?,
+          fn ref -> {:ok, ref, service} end
+        )
 
       {:pending, token, next_bs} ->
         register_pending(
@@ -985,15 +970,22 @@ defmodule Zeroconf.Server do
   defp dispatch_tracked_handle(
          state,
          from,
-         _op,
+         op,
          owner,
-         _deadline,
+         deadline,
          use_handoff?,
          {:ok, backend_ref, next_bs}
        ) do
-    next_state = %{state | backend_state: next_bs}
-
-    reply_sync_handle(next_state, from, owner, backend_ref, use_handoff?, fn ref -> {:ok, ref} end)
+    finish_sync_handle(
+      %{state | backend_state: next_bs},
+      from,
+      op,
+      owner,
+      backend_ref,
+      deadline,
+      use_handoff?,
+      fn ref -> {:ok, ref} end
+    )
   end
 
   defp dispatch_tracked_handle(
@@ -1026,6 +1018,34 @@ defmodule Zeroconf.Server do
          {:error, reason, next_bs}
        ) do
     {:reply, {:error, reason}, %{state | backend_state: next_bs}}
+  end
+
+  defp finish_sync_handle(
+         state,
+         {caller_pid, _tag} = from,
+         op,
+         owner,
+         backend_ref,
+         deadline,
+         use_handoff?,
+         reply_fn
+       ) do
+    cond do
+      not alive_local?(caller_pid) ->
+        next_bs =
+          cancel_untracked_handle(backend_ref, state.registry, state.backend, state.backend_state)
+
+        {:noreply, %{state | backend_state: next_bs}}
+
+      deadline_expired?(deadline) ->
+        next_bs =
+          cancel_untracked_handle(backend_ref, state.registry, state.backend, state.backend_state)
+
+        {:reply, {:error, Error.new(:timeout, op)}, %{state | backend_state: next_bs}}
+
+      true ->
+        reply_sync_handle(state, from, owner, backend_ref, use_handoff?, reply_fn)
+    end
   end
 
   defp reply_sync_handle(state, {caller_pid, _tag}, owner, backend_ref, use_handoff?, reply_fn) do
@@ -1144,21 +1164,14 @@ defmodule Zeroconf.Server do
             cancel_timer_safe(entry.timer_ref)
             next_order = delete_token(state_no_mon.pending_order, token)
 
-            abandoned_state =
-              record_abandoned_pending(
+            final_state =
+              retire_abandoned_pending(
                 %{state_no_mon | pending: next_pending, pending_order: next_order},
                 token,
                 entry.kind
               )
 
-            next_bs =
-              cancel_pending_backend(
-                abandoned_state.backend,
-                token,
-                abandoned_state.backend_state
-              )
-
-            {:noreply, %{abandoned_state | backend_state: next_bs}}
+            {:noreply, final_state}
         end
     end
   end
@@ -1243,6 +1256,11 @@ defmodule Zeroconf.Server do
 
   defp process_backend_events([{:pending_reply, token, result} | rest], state) do
     next_state = complete_pending(state, token, result)
+    process_backend_events(rest, next_state)
+  end
+
+  defp process_backend_events([{:pending_retired, token} | rest], state) do
+    next_state = %{state | abandoned_pending: Map.delete(state.abandoned_pending, token)}
     process_backend_events(rest, next_state)
   end
 
@@ -1473,60 +1491,23 @@ defmodule Zeroconf.Server do
   defp handle_creating_kind?({:tracked_handle, _owner}), do: true
   defp handle_creating_kind?(_other), do: false
 
-  defp record_abandoned_pending(
-         %__MODULE__{abandoned_pending: abandoned, abandoned_queue: queue} = state,
-         token,
-         kind
-       ) do
-    if handle_creating_kind?(kind) and not Map.has_key?(abandoned, token) do
-      {trimmed_abandoned, trimmed_queue} =
-        evict_abandoned_if_full(abandoned, queue, @max_abandoned_pending)
+  defp retire_abandoned_pending(state, token, kind) do
+    case cancel_pending_backend(state.backend, token, state.backend_state) do
+      {:retired, next_bs} ->
+        %{state | backend_state: next_bs}
 
-      %{
-        state
-        | abandoned_pending: Map.put(trimmed_abandoned, token, true),
-          abandoned_queue: queue_push(trimmed_queue, token)
-      }
+      {:ok, next_bs} ->
+        record_abandoned_pending(%{state | backend_state: next_bs}, token, kind)
+    end
+  end
+
+  defp record_abandoned_pending(%__MODULE__{abandoned_pending: abandoned} = state, token, kind) do
+    if handle_creating_kind?(kind) do
+      %{state | abandoned_pending: Map.put(abandoned, token, true)}
     else
       state
     end
   end
-
-  defp evict_abandoned_if_full(abandoned, queue, max) do
-    if map_size(abandoned) < max do
-      {abandoned, queue}
-    else
-      evict_abandoned_from_queue(abandoned, queue)
-    end
-  end
-
-  defp evict_abandoned_from_queue(abandoned, {front, back}) do
-    case evict_from_list(abandoned, front) do
-      {:evicted, next_abandoned, rest_front} ->
-        {next_abandoned, {rest_front, back}}
-
-      :none ->
-        evict_abandoned_from_back(abandoned, back)
-    end
-  end
-
-  defp evict_abandoned_from_back(abandoned, back) do
-    case evict_from_list(abandoned, reverse_list(back, [])) do
-      {:evicted, next_abandoned, rest_front} -> {next_abandoned, {rest_front, []}}
-      :none -> {abandoned, {[], []}}
-    end
-  end
-
-  defp evict_from_list(_abandoned, []), do: :none
-
-  defp evict_from_list(abandoned, [head | rest]) do
-    case :maps.take(head, abandoned) do
-      {_val, next_abandoned} -> {:evicted, next_abandoned, rest}
-      :error -> evict_from_list(abandoned, rest)
-    end
-  end
-
-  defp queue_push({front, back}, item), do: {front, [item | back]}
 
   defp relative_deadline(:infinity), do: :infinity
   defp relative_deadline(ms) when is_integer(ms) and ms >= 0, do: {:relative, ms}
@@ -1629,10 +1610,12 @@ defmodule Zeroconf.Server do
 
   defp cancel_pending_backend(backend, token, backend_state) do
     if function_exported?(backend, :cancel_pending, 2) do
-      {:ok, next_bs} = backend.cancel_pending(token, backend_state)
-      next_bs
+      case backend.cancel_pending(token, backend_state) do
+        {:retired, next_bs} -> {:retired, next_bs}
+        {:ok, next_bs} -> {:ok, next_bs}
+      end
     else
-      backend_state
+      {:ok, backend_state}
     end
   end
 
