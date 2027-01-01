@@ -83,11 +83,16 @@ defmodule Zeroconf.Stream do
 
     Stream.resource(
       fn ->
-        start_watch(server, timeout, fn target ->
-          Server.watch_host(target, hostname,
-            family: family,
-            interface_index: interface_index,
-            owner: self()
+        start_watch(server, timeout, fn target, server_deadline ->
+          Server.watch_host_until(
+            target,
+            hostname,
+            [
+              family: family,
+              interface_index: interface_index,
+              owner: self()
+            ],
+            server_deadline
           )
         end)
       end,
@@ -124,11 +129,17 @@ defmodule Zeroconf.Stream do
 
     Stream.resource(
       fn ->
-        start_watch(server, timeout, fn target ->
-          Server.watch_record(target, name, rr_type,
-            class: rr_class,
-            interface_index: interface_index,
-            owner: self()
+        start_watch(server, timeout, fn target, server_deadline ->
+          Server.watch_record_until(
+            target,
+            name,
+            rr_type,
+            [
+              class: rr_class,
+              interface_index: interface_index,
+              owner: self()
+            ],
+            server_deadline
           )
         end)
       end,
@@ -148,9 +159,10 @@ defmodule Zeroconf.Stream do
     case GenServer.whereis(server) do
       target when is_pid(target) ->
         deadline = deadline_for(timeout)
+        server_deadline = server_deadline_for(deadline, timeout)
         mon = Process.monitor(target)
 
-        case start_watch_safe(target, start_fun) do
+        case start_watch_safe(target, server_deadline, start_fun) do
           {:ok, ref} ->
             {:active, target, ref, mon, deadline, MapSet.new()}
 
@@ -168,8 +180,8 @@ defmodule Zeroconf.Stream do
     end
   end
 
-  defp start_watch_safe(target, start_fun) do
-    case start_fun.(target) do
+  defp start_watch_safe(target, watch_timeout, start_fun) do
+    case start_fun.(target, watch_timeout) do
       {:ok, ref} -> {:ok, ref}
       {:error, %Error{reason: :invalid_option} = err} -> {:invalid_option, err}
       {:error, _reason} -> :error
@@ -273,6 +285,10 @@ defmodule Zeroconf.Stream do
       0 -> :ok
     end
   end
+
+  defp server_deadline_for(:infinity, _timeout), do: :infinity
+  defp server_deadline_for(deadline_ms, 0), do: {:monotonic, deadline_ms, true}
+  defp server_deadline_for(deadline_ms, _timeout), do: {:monotonic, deadline_ms, false}
 
   defp deadline_for(:infinity), do: :infinity
 
