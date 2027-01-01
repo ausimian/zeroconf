@@ -18,15 +18,15 @@ and [`zeroconf_avahi`](https://github.com/ausimian/zeroconf_avahi)).
 
 ---
 
-## Phase 1 — Mix Project Scaffold
+## Phase 1 — Mix Project Scaffold (Complete)
 
-- Create the Mix project at repository root following Cordial conventions:
+- [x] Create the Mix project at repository root following Cordial conventions:
   - `mix.exs` with `precommit`, `test.laws`, `laws.ide`, `preferred_envs`,
     `boundary` (`only: [:test, :laws]`), `lynx` (`only: :laws`),
     `credo --strict`, `dialyxir`, and `ex_doc`.
   - `.formatter.exs` (with Lynx `locals_without_parens`), `.credo.exs`, and
     `laws/test_helper.exs`.
-- Do not create `RELEASE.md` until after the initial release.
+- [x] Do not create `RELEASE.md` until after the initial release.
 
 ---
 
