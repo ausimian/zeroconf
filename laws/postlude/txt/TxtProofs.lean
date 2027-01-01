@@ -583,7 +583,8 @@ private theorem wire_length_acc_eq_add (es : List Term) (total : Nat)
 
 private theorem iolist_to_binary_pairs (xs : List (UInt8 × List UInt8)) :
     Erlang.erlang.«iolist_to_binary/1»
-        (Term.list (xs.map fun (len_b, raw) => .cons (.integer len_b.toNat) (binOf raw))) =
+        (Term.list (xs.map fun (len_b, raw) =>
+          .cons (.integer len_b.toNat) (.cons (binOf raw) .nil))) =
       .ok (binOf (xs.flatMap fun (len_b, raw) => len_b :: raw)) := by
   induction xs with
   | nil =>
@@ -593,31 +594,41 @@ private theorem iolist_to_binary_pairs (xs : List (UInt8 × List UInt8)) :
     have hraw :
         Erlang.erlang.«iolist_to_binary/1» (binOf raw) = .ok (binOf raw) :=
       Erlang.erlang.iolist_to_binary_binary ⟨raw.toArray⟩
+    have hraw_nil :
+        Erlang.erlang.«iolist_to_binary/1» (.cons (binOf raw) .nil) = .ok (binOf raw) := by
+      have hjoin_nil :=
+        Erlang.erlang.iolist_to_binary_join
+          (binOf raw) .nil ⟨raw.toArray⟩ ⟨#[]⟩ hraw Erlang.erlang.iolist_to_binary_nil
+      have hba : (⟨raw.toArray⟩ : ByteArray) ++ ⟨#[]⟩ = ⟨raw.toArray⟩ := by
+        simpa using byteArray_append_list raw []
+      rw [hjoin_nil]
+      simp [hba]
     have hpair :
-        Erlang.erlang.«iolist_to_binary/1» (.cons (.integer len_b.toNat) (binOf raw)) =
+        Erlang.erlang.«iolist_to_binary/1»
+            (.cons (.integer len_b.toNat) (.cons (binOf raw) .nil)) =
           .ok (binOf (len_b :: raw)) := by
       have hbc :=
-        Erlang.erlang.iolist_to_binary_byte_cons (len_b.toNat : Int) (binOf raw) ⟨raw.toArray⟩
-          (Int.natCast_nonneg _) (by have := len_b.toNat_lt; omega) hraw
+        Erlang.erlang.iolist_to_binary_byte_cons (len_b.toNat : Int) (.cons (binOf raw) .nil)
+          ⟨raw.toArray⟩ (Int.natCast_nonneg _) (by have := len_b.toNat_lt; omega) hraw_nil
       rw [Int.toNat_natCast, UInt8.ofNat_toNat] at hbc
       exact hbc
     have hjoin :=
       Erlang.erlang.iolist_to_binary_join
-        (.cons (.integer len_b.toNat) (binOf raw))
-        (Term.list (tl.map fun (b, r) => .cons (.integer b.toNat) (binOf r)))
+        (.cons (.integer len_b.toNat) (.cons (binOf raw) .nil))
+        (Term.list (tl.map fun (b, r) => .cons (.integer b.toNat) (.cons (binOf r) .nil)))
         ⟨(len_b :: raw).toArray⟩
         ⟨(tl.flatMap fun (b, r) => b :: r).toArray⟩
         hpair ih
     have hba := byteArray_append_list (len_b :: raw) (tl.flatMap fun (b, r) => b :: r)
     rw [show Term.list (((len_b, raw) :: tl).map fun (b, r) =>
-          .cons (.integer b.toNat) (binOf r)) =
-          .cons (.cons (.integer len_b.toNat) (binOf raw))
-            (Term.list (tl.map fun (b, r) => .cons (.integer b.toNat) (binOf r))) from rfl]
+          .cons (.integer b.toNat) (.cons (binOf r) .nil)) =
+          .cons (.cons (.integer len_b.toNat) (.cons (binOf raw) .nil))
+            (Term.list (tl.map fun (b, r) => .cons (.integer b.toNat) (.cons (binOf r) .nil))) from rfl]
     rw [hjoin]
     simp [List.flatMap_cons, hba]
 
 private def pairsTerms (xs : List (UInt8 × List UInt8)) : List Term :=
-  xs.map fun (len_b, raw) => .cons (.integer len_b.toNat) (binOf raw)
+  xs.map fun (len_b, raw) => .cons (.integer len_b.toNat) (.cons (binOf raw) .nil)
 
 private def pairsBytes (xs : List (UInt8 × List UInt8)) : List UInt8 :=
   xs.flatMap fun (len_b, raw) => len_b :: raw
@@ -652,7 +663,8 @@ private theorem encode_wire_acc_ok (es : List Term) (size : Nat)
         simp [pairsTerms, List.map_reverse]
       simp only [hrev, hmap_rev, Bind.bind, Except.bind, pure, Except.pure]
       rw [show pairsTerms acc.reverse =
-            acc.reverse.map (fun (len_b, raw) => .cons (.integer len_b.toNat) (binOf raw)) from rfl]
+            acc.reverse.map (fun (len_b, raw) =>
+              .cons (.integer len_b.toNat) (.cons (binOf raw) .nil)) from rfl]
       rw [iolist_to_binary_pairs acc.reverse]
       simp [pairsBytes]
     · intro dacc
@@ -688,7 +700,8 @@ private theorem encode_wire_acc_ok (es : List Term) (size : Nat)
         omega
       have hgt_false := gt_65535_false (size + 1 + raw.length) (by omega)
       have hcons_eq :
-          Term.cons (Term.cons (Term.integer raw.length) (binOf raw)) (Term.list (pairsTerms acc)) =
+          Term.cons (Term.cons (Term.integer raw.length) (Term.cons (binOf raw) Term.nil))
+              (Term.list (pairsTerms acc)) =
             Term.list (pairsTerms ((len_b, raw) :: acc)) := by
         simp [pairsTerms, Term.list, hlen_b]
       simp only [henc_hd, hsz, Erlang.erlang.«+/2», Bind.bind, Except.bind, hadd]
@@ -755,7 +768,7 @@ private theorem encode_wire_acc_overflow (es : List Term) (size : Nat) (acc : Te
       simp only [henc_hd, hsz, Erlang.erlang.«+/2», Bind.bind, Except.bind, hadd]
       rw [hgt_false]
       exact ih (size + 1 + raw.length)
-        (.cons (.cons (.integer raw.length) (binOf raw)) acc) d_tl
+        (.cons (.cons (.integer raw.length) (.cons (binOf raw) .nil)) acc) d_tl
         (fun e he => hvalid e (List.mem_cons_of_mem hd he))
         hwl_tl'
         (by omega)

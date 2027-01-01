@@ -212,7 +212,7 @@ defmodule Zeroconf.Codec.Txt do
         if next_size > @max_txt_bytes do
           {:error, Error.new(:invalid_txt, :txt_too_long)}
         else
-          encode_wire_acc(rest, next_size, [[len | raw] | acc])
+          encode_wire_acc(rest, next_size, [[len, raw] | acc])
         end
 
       {:error, _} = err ->
