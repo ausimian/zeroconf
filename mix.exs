@@ -15,7 +15,7 @@ defmodule Zeroconf.MixProject do
       consolidate_protocols: Mix.env() != :test,
       start_permanent: Mix.env() == :prod,
       description:
-        "Core Elixir/OTP mDNS / DNS-SD library with pure codecs, backend behaviour, and ownership supervision, backed by Lean 4 formal proofs via Lynx.",
+        "Core Elixir/OTP mDNS / DNS-SD library with pure codecs, backend behaviour, and ownership supervision.",
       source_url: @source_url,
       homepage_url: @source_url,
       package: package(),
