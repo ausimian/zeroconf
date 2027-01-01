@@ -329,5 +329,26 @@ defmodule Zeroconf.StreamTest do
       refute_receive {:mock_backend, {:watch_record, _, _, _}}
       refute_receive {:mock_backend, {:backend_cancel, _, _}}
     end
+
+    test "constrains stalled async watch_host and watch_record setup to the stream timeout" do
+      server = start_server(pending_ops: [:watch_host, :watch_record])
+
+      t0 = System.monotonic_time(:millisecond)
+      assert [] == ZStream.resolve_host(server, "stalled.local", timeout: 20) |> Enum.to_list()
+      elapsed_host = System.monotonic_time(:millisecond) - t0
+      assert elapsed_host < 500
+      assert_receive {:mock_backend, {:pending_started, :watch_host, tok1, _}}
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^tok1, 1}}
+
+      t1 = System.monotonic_time(:millisecond)
+
+      assert [] ==
+               ZStream.query_record(server, "stalled.local", :txt, timeout: 20) |> Enum.to_list()
+
+      elapsed_rec = System.monotonic_time(:millisecond) - t1
+      assert elapsed_rec < 500
+      assert_receive {:mock_backend, {:pending_started, :watch_record, tok2, _}}
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^tok2, 1}}
+    end
   end
 end

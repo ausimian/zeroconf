@@ -34,16 +34,17 @@ defmodule Zeroconf.Server do
   @default_pending_timeout 5_000
   @default_resolve_timeout 5_000
   @call_timeout_grace 1_000
-  @default_async_call_timeout @default_pending_timeout + @call_timeout_grace
   @default_ttl 120
   @max_u16 65_535
 
   @type pending_kind ::
           {:register_service, pid()}
           | {:tracked_handle, pid()}
-          | :plain
+          | {:value, :resolve_service | :resolve_address}
+          | :ok
 
   @type pending_entry :: %{
+          id: reference(),
           token: Backend.token(),
           op: atom(),
           kind: pending_kind(),
@@ -114,9 +115,9 @@ defmodule Zeroconf.Server do
   """
   @spec register_service(GenServer.server(), keyword(), timeout()) ::
           {:ok, reference(), Service.t()} | {:error, Backend.publish_error()}
-  def register_service(server, opts, call_timeout \\ @default_async_call_timeout)
+  def register_service(server, opts, call_timeout \\ @default_call_timeout)
       when is_list(opts) do
-    GenServer.call(server, {:register_service, opts}, call_timeout)
+    call_with_pending_timeout(server, {:register_service, opts}, call_timeout)
   end
 
   @doc """
@@ -124,8 +125,8 @@ defmodule Zeroconf.Server do
   """
   @spec update_service_txt(GenServer.server(), reference(), Service.txt(), timeout()) ::
           :ok | {:error, :not_found | Error.t()}
-  def update_service_txt(server, ref, txt, call_timeout \\ @default_async_call_timeout) do
-    GenServer.call(server, {:update_service_txt, ref, txt}, call_timeout)
+  def update_service_txt(server, ref, txt, call_timeout \\ @default_call_timeout) do
+    call_with_pending_timeout(server, {:update_service_txt, ref, txt}, call_timeout)
   end
 
   @doc """
@@ -143,10 +144,10 @@ defmodule Zeroconf.Server do
         hostname,
         ip,
         opts \\ [],
-        call_timeout \\ @default_async_call_timeout
+        call_timeout \\ @default_call_timeout
       )
       when is_list(opts) do
-    GenServer.call(server, {:register_alias, hostname, ip, opts}, call_timeout)
+    call_with_pending_timeout(server, {:register_alias, hostname, ip, opts}, call_timeout)
   end
 
   @doc """
@@ -158,10 +159,10 @@ defmodule Zeroconf.Server do
         server,
         %Record{} = record,
         opts \\ [],
-        call_timeout \\ @default_async_call_timeout
+        call_timeout \\ @default_call_timeout
       )
       when is_list(opts) do
-    GenServer.call(server, {:register_record, record, opts}, call_timeout)
+    call_with_pending_timeout(server, {:register_record, record, opts}, call_timeout)
   end
 
   @doc """
@@ -174,10 +175,10 @@ defmodule Zeroconf.Server do
         ref,
         rdata,
         opts \\ [],
-        call_timeout \\ @default_async_call_timeout
+        call_timeout \\ @default_call_timeout
       )
       when is_list(opts) do
-    GenServer.call(server, {:update_record, ref, rdata, opts}, call_timeout)
+    call_with_pending_timeout(server, {:update_record, ref, rdata, opts}, call_timeout)
   end
 
   @doc """
@@ -185,9 +186,9 @@ defmodule Zeroconf.Server do
   """
   @spec browse_services(GenServer.server(), String.t(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def browse_services(server, type, opts \\ [], call_timeout \\ @default_async_call_timeout)
+  def browse_services(server, type, opts \\ [], call_timeout \\ @default_call_timeout)
       when is_list(opts) do
-    GenServer.call(server, {:browse_services, type, opts}, call_timeout)
+    call_with_pending_timeout(server, {:browse_services, type, opts}, call_timeout)
   end
 
   @doc """
@@ -195,9 +196,9 @@ defmodule Zeroconf.Server do
   """
   @spec browse_service_types(GenServer.server(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def browse_service_types(server, opts \\ [], call_timeout \\ @default_async_call_timeout)
+  def browse_service_types(server, opts \\ [], call_timeout \\ @default_call_timeout)
       when is_list(opts) do
-    GenServer.call(server, {:browse_service_types, opts}, call_timeout)
+    call_with_pending_timeout(server, {:browse_service_types, opts}, call_timeout)
   end
 
   @doc """
@@ -205,9 +206,9 @@ defmodule Zeroconf.Server do
   """
   @spec browse_domains(GenServer.server(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def browse_domains(server, opts \\ [], call_timeout \\ @default_async_call_timeout)
+  def browse_domains(server, opts \\ [], call_timeout \\ @default_call_timeout)
       when is_list(opts) do
-    GenServer.call(server, {:browse_domains, opts}, call_timeout)
+    call_with_pending_timeout(server, {:browse_domains, opts}, call_timeout)
   end
 
   @doc """
@@ -220,10 +221,10 @@ defmodule Zeroconf.Server do
         name,
         rr_type,
         opts \\ [],
-        call_timeout \\ @default_async_call_timeout
+        call_timeout \\ @default_call_timeout
       )
       when is_list(opts) do
-    GenServer.call(server, {:watch_record, name, rr_type, opts}, call_timeout)
+    call_with_pending_timeout(server, {:watch_record, name, rr_type, opts}, call_timeout)
   end
 
   @doc """
@@ -231,9 +232,9 @@ defmodule Zeroconf.Server do
   """
   @spec watch_host(GenServer.server(), String.t(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def watch_host(server, hostname, opts \\ [], call_timeout \\ @default_async_call_timeout)
+  def watch_host(server, hostname, opts \\ [], call_timeout \\ @default_call_timeout)
       when is_list(opts) do
-    GenServer.call(server, {:watch_host, hostname, opts}, call_timeout)
+    call_with_pending_timeout(server, {:watch_host, hostname, opts}, call_timeout)
   end
 
   @doc """
@@ -264,8 +265,20 @@ defmodule Zeroconf.Server do
   """
   @spec reconfirm_record(GenServer.server(), Record.t(), timeout()) ::
           :ok | {:error, Error.t()}
-  def reconfirm_record(server, %Record{} = record, call_timeout \\ @default_async_call_timeout) do
-    GenServer.call(server, {:reconfirm_record, record}, call_timeout)
+  def reconfirm_record(server, %Record{} = record, call_timeout \\ @default_call_timeout) do
+    call_with_pending_timeout(server, {:reconfirm_record, record}, call_timeout)
+  end
+
+  defp call_with_pending_timeout(server, request, :infinity) do
+    GenServer.call(server, {:with_timeout, :infinity, request}, :infinity)
+  end
+
+  defp call_with_pending_timeout(server, request, ms) when is_integer(ms) and ms >= 0 do
+    GenServer.call(server, {:with_timeout, ms, request}, ms + @call_timeout_grace)
+  end
+
+  defp call_with_pending_timeout(_server, _request, other) do
+    {:error, Error.new(:invalid_option, {:timeout, other})}
   end
 
   # ---------------------------------------------------------------------------
@@ -326,24 +339,41 @@ defmodule Zeroconf.Server do
     end
   end
 
-  def handle_call({:register_service, opts}, {caller_pid, _tag} = from, state)
-      when is_list(opts) do
+  def handle_call({:with_timeout, pending_timeout, request}, from, state) do
+    case validate_timeout(pending_timeout) do
+      :ok -> handle_request(request, from, pending_timeout, state)
+      {:error, err} -> {:reply, {:error, err}, state}
+    end
+  end
+
+  def handle_call(request, from, state) do
+    handle_request(request, from, @default_pending_timeout, state)
+  end
+
+  defp handle_request(
+         {:register_service, opts},
+         {caller_pid, _tag} = from,
+         pending_timeout,
+         state
+       )
+       when is_list(opts) do
     case parse_register_service_opts(opts, caller_pid) do
       {:ok, owner, backend_opts} ->
-        dispatch_service_registration(state, from, owner, backend_opts)
+        dispatch_service_registration(state, from, owner, backend_opts, pending_timeout)
 
       {:error, err} ->
         {:reply, {:error, err}, state}
     end
   end
 
-  def handle_call({:update_service_txt, ref, txt}, from, state) do
+  defp handle_request({:update_service_txt, ref, txt}, from, pending_timeout, state) do
     with {:ok, %{backend_ref: backend_ref}} <- fetch_handle(state.registry, ref),
          {:ok, _encoded} <- Txt.encode_entries(txt) do
       dispatch_plain_ok(
         state,
         from,
         :update_service_txt,
+        pending_timeout,
         state.backend.update_service_txt(backend_ref, txt, state.backend_state)
       )
     else
@@ -352,8 +382,13 @@ defmodule Zeroconf.Server do
     end
   end
 
-  def handle_call({:register_alias, hostname, ip, opts}, {caller_pid, _tag} = from, state)
-      when is_list(opts) do
+  defp handle_request(
+         {:register_alias, hostname, ip, opts},
+         {caller_pid, _tag} = from,
+         pending_timeout,
+         state
+       )
+       when is_list(opts) do
     with :ok <- validate_non_empty_binary(hostname, :hostname),
          {:ok, _type, _rdata} <- Rdata.encode_ip(ip),
          {:ok, owner, backend_opts} <- parse_register_alias_opts(opts, caller_pid) do
@@ -362,6 +397,7 @@ defmodule Zeroconf.Server do
         from,
         :register_alias,
         owner,
+        pending_timeout,
         state.backend.register_alias(hostname, ip, backend_opts, state.backend_state)
       )
     else
@@ -370,8 +406,13 @@ defmodule Zeroconf.Server do
     end
   end
 
-  def handle_call({:register_record, %Record{} = record, opts}, {caller_pid, _tag} = from, state)
-      when is_list(opts) do
+  defp handle_request(
+         {:register_record, %Record{} = record, opts},
+         {caller_pid, _tag} = from,
+         pending_timeout,
+         state
+       )
+       when is_list(opts) do
     with :ok <- validate_record(record),
          {:ok, owner, backend_opts} <- parse_register_record_opts(opts, caller_pid) do
       dispatch_tracked_handle(
@@ -379,6 +420,7 @@ defmodule Zeroconf.Server do
         from,
         :register_record,
         owner,
+        pending_timeout,
         state.backend.register_record(record, backend_opts, state.backend_state)
       )
     else
@@ -387,7 +429,8 @@ defmodule Zeroconf.Server do
     end
   end
 
-  def handle_call({:update_record, ref, rdata, opts}, from, state) when is_list(opts) do
+  defp handle_request({:update_record, ref, rdata, opts}, from, pending_timeout, state)
+       when is_list(opts) do
     with {:ok, %{backend_ref: backend_ref}} <- fetch_handle(state.registry, ref),
          :ok <- validate_binary(rdata, :rdata),
          {:ok, backend_opts} <- parse_update_record_opts(opts) do
@@ -395,6 +438,7 @@ defmodule Zeroconf.Server do
         state,
         from,
         :update_record,
+        pending_timeout,
         state.backend.update_record(backend_ref, rdata, backend_opts, state.backend_state)
       )
     else
@@ -403,8 +447,13 @@ defmodule Zeroconf.Server do
     end
   end
 
-  def handle_call({:browse_services, type, opts}, {caller_pid, _tag} = from, state)
-      when is_list(opts) do
+  defp handle_request(
+         {:browse_services, type, opts},
+         {caller_pid, _tag} = from,
+         pending_timeout,
+         state
+       )
+       when is_list(opts) do
     with :ok <- validate_non_empty_binary(type, :type),
          {:ok, owner, backend_opts} <- parse_browse_domain_if_opts(opts, caller_pid) do
       dispatch_tracked_handle(
@@ -412,6 +461,7 @@ defmodule Zeroconf.Server do
         from,
         :browse_services,
         owner,
+        pending_timeout,
         state.backend.browse_services(type, backend_opts, state.backend_state)
       )
     else
@@ -420,8 +470,13 @@ defmodule Zeroconf.Server do
     end
   end
 
-  def handle_call({:browse_service_types, opts}, {caller_pid, _tag} = from, state)
-      when is_list(opts) do
+  defp handle_request(
+         {:browse_service_types, opts},
+         {caller_pid, _tag} = from,
+         pending_timeout,
+         state
+       )
+       when is_list(opts) do
     case parse_browse_domain_if_opts(opts, caller_pid) do
       {:ok, owner, backend_opts} ->
         dispatch_tracked_handle(
@@ -429,6 +484,7 @@ defmodule Zeroconf.Server do
           from,
           :browse_service_types,
           owner,
+          pending_timeout,
           state.backend.browse_service_types(backend_opts, state.backend_state)
         )
 
@@ -437,7 +493,13 @@ defmodule Zeroconf.Server do
     end
   end
 
-  def handle_call({:browse_domains, opts}, {caller_pid, _tag} = from, state) when is_list(opts) do
+  defp handle_request(
+         {:browse_domains, opts},
+         {caller_pid, _tag} = from,
+         pending_timeout,
+         state
+       )
+       when is_list(opts) do
     case parse_browse_domains_opts(opts, caller_pid) do
       {:ok, owner, backend_opts} ->
         dispatch_tracked_handle(
@@ -445,6 +507,7 @@ defmodule Zeroconf.Server do
           from,
           :browse_domains,
           owner,
+          pending_timeout,
           state.backend.browse_domains(backend_opts, state.backend_state)
         )
 
@@ -453,8 +516,13 @@ defmodule Zeroconf.Server do
     end
   end
 
-  def handle_call({:watch_record, name, rr_type, opts}, {caller_pid, _tag} = from, state)
-      when is_list(opts) do
+  defp handle_request(
+         {:watch_record, name, rr_type, opts},
+         {caller_pid, _tag} = from,
+         pending_timeout,
+         state
+       )
+       when is_list(opts) do
     with :ok <- validate_non_empty_binary(name, :name),
          :ok <- validate_rr_type(rr_type),
          {:ok, owner, backend_opts} <- parse_watch_record_opts(opts, caller_pid) do
@@ -463,6 +531,7 @@ defmodule Zeroconf.Server do
         from,
         :watch_record,
         owner,
+        pending_timeout,
         state.backend.watch_record(name, rr_type, backend_opts, state.backend_state)
       )
     else
@@ -471,8 +540,13 @@ defmodule Zeroconf.Server do
     end
   end
 
-  def handle_call({:watch_host, hostname, opts}, {caller_pid, _tag} = from, state)
-      when is_list(opts) do
+  defp handle_request(
+         {:watch_host, hostname, opts},
+         {caller_pid, _tag} = from,
+         pending_timeout,
+         state
+       )
+       when is_list(opts) do
     with :ok <- validate_non_empty_binary(hostname, :hostname),
          {:ok, owner, backend_opts} <- parse_watch_host_opts(opts, caller_pid) do
       dispatch_tracked_handle(
@@ -480,6 +554,7 @@ defmodule Zeroconf.Server do
         from,
         :watch_host,
         owner,
+        pending_timeout,
         state.backend.watch_host(hostname, backend_opts, state.backend_state)
       )
     else
@@ -488,8 +563,13 @@ defmodule Zeroconf.Server do
     end
   end
 
-  def handle_call({:resolve_service_meta, %Instance{} = instance, opts}, from, state)
-      when is_list(opts) do
+  defp handle_request(
+         {:resolve_service_meta, %Instance{} = instance, opts},
+         from,
+         _pending_timeout,
+         state
+       )
+       when is_list(opts) do
     with :ok <- validate_instance(instance),
          {:ok, backend_opts} <- parse_resolve_service_opts(opts) do
       timeout = get_opt(backend_opts, :timeout, @default_resolve_timeout)
@@ -503,7 +583,7 @@ defmodule Zeroconf.Server do
             %{state | backend_state: next_bs},
             token,
             :resolve_service,
-            :plain,
+            {:value, :resolve_service},
             from,
             timeout
           )
@@ -517,7 +597,8 @@ defmodule Zeroconf.Server do
     end
   end
 
-  def handle_call({:resolve_address, ip, opts}, from, state) when is_list(opts) do
+  defp handle_request({:resolve_address, ip, opts}, from, _pending_timeout, state)
+       when is_list(opts) do
     with {:ok, _type, _rdata} <- Rdata.encode_ip(ip),
          {:ok, backend_opts} <- parse_resolve_address_opts(opts) do
       timeout = get_opt(backend_opts, :timeout, @default_resolve_timeout)
@@ -531,7 +612,7 @@ defmodule Zeroconf.Server do
             %{state | backend_state: next_bs},
             token,
             :resolve_address,
-            :plain,
+            {:value, :resolve_address},
             from,
             timeout
           )
@@ -545,28 +626,29 @@ defmodule Zeroconf.Server do
     end
   end
 
-  def handle_call({:reconfirm_record, %Record{} = record}, from, state) do
+  defp handle_request({:reconfirm_record, %Record{} = record}, from, pending_timeout, state) do
     case validate_record(record) do
-      :ok -> dispatch_reconfirm(record, from, state)
+      :ok -> dispatch_reconfirm(record, from, pending_timeout, state)
       {:error, err} -> {:reply, {:error, err}, state}
     end
   end
 
-  def handle_call(request, _from, state) do
+  defp handle_request(request, _from, _pending_timeout, state) do
     {:reply, {:error, Error.new(:invalid_option, {:request, request})}, state}
   end
 
   @impl GenServer
-  def handle_info({:zeroconf_pending_timeout, token}, state) do
-    case take_pending(state, token) do
-      :error ->
-        {:noreply, state}
-
-      {:ok, entry, next_state} ->
+  def handle_info({:zeroconf_pending_timeout, pending_id, token}, state) do
+    case Map.fetch(state.pending, token) do
+      {:ok, %{id: ^pending_id}} ->
+        {:ok, entry, next_state} = take_pending(state, token)
         Process.demonitor(entry.mon_ref, [:flush])
         next_bs = cancel_pending_backend(next_state.backend, token, next_state.backend_state)
         GenServer.reply(entry.from, {:error, Error.new(:timeout, entry.op)})
         {:noreply, %{next_state | backend_state: next_bs}}
+
+      _other ->
+        {:noreply, state}
     end
   end
 
@@ -596,7 +678,7 @@ defmodule Zeroconf.Server do
   # Ownership & routing helpers (plain recursion; no Enum/Keyword dispatch)
   # ---------------------------------------------------------------------------
 
-  defp dispatch_service_registration(state, from, owner, backend_opts) do
+  defp dispatch_service_registration(state, from, owner, backend_opts, pending_timeout) do
     case state.backend.register_service(backend_opts, state.backend_state) do
       {:ok, backend_ref, %Service{} = service, next_bs} ->
         next_state = %{state | backend_state: next_bs}
@@ -616,7 +698,7 @@ defmodule Zeroconf.Server do
           :register_service,
           {:register_service, owner},
           from,
-          @default_pending_timeout
+          pending_timeout
         )
 
       {:error, reason, next_bs} ->
@@ -624,12 +706,13 @@ defmodule Zeroconf.Server do
     end
   end
 
-  defp dispatch_reconfirm(record, from, state) do
+  defp dispatch_reconfirm(record, from, pending_timeout, state) do
     if function_exported?(state.backend, :reconfirm_record, 2) do
       dispatch_plain_ok(
         state,
         from,
         :reconfirm_record,
+        pending_timeout,
         state.backend.reconfirm_record(record, state.backend_state)
       )
     else
@@ -637,26 +720,33 @@ defmodule Zeroconf.Server do
     end
   end
 
-  defp dispatch_plain_ok(state, _from, _op, {:ok, next_bs}) do
+  defp dispatch_plain_ok(state, _from, _op, _pending_timeout, {:ok, next_bs}) do
     {:reply, :ok, %{state | backend_state: next_bs}}
   end
 
-  defp dispatch_plain_ok(state, from, op, {:pending, token, next_bs}) do
+  defp dispatch_plain_ok(state, from, op, pending_timeout, {:pending, token, next_bs}) do
     register_pending(
       %{state | backend_state: next_bs},
       token,
       op,
-      :plain,
+      :ok,
       from,
-      @default_pending_timeout
+      pending_timeout
     )
   end
 
-  defp dispatch_plain_ok(state, _from, _op, {:error, err, next_bs}) do
+  defp dispatch_plain_ok(state, _from, _op, _pending_timeout, {:error, err, next_bs}) do
     {:reply, {:error, err}, %{state | backend_state: next_bs}}
   end
 
-  defp dispatch_tracked_handle(state, _from, _op, owner, {:ok, backend_ref, next_bs}) do
+  defp dispatch_tracked_handle(
+         state,
+         _from,
+         _op,
+         owner,
+         _pending_timeout,
+         {:ok, backend_ref, next_bs}
+       ) do
     next_state = %{state | backend_state: next_bs}
 
     case track_handle(next_state, backend_ref, owner) do
@@ -668,18 +758,32 @@ defmodule Zeroconf.Server do
     end
   end
 
-  defp dispatch_tracked_handle(state, from, op, owner, {:pending, token, next_bs}) do
+  defp dispatch_tracked_handle(
+         state,
+         from,
+         op,
+         owner,
+         pending_timeout,
+         {:pending, token, next_bs}
+       ) do
     register_pending(
       %{state | backend_state: next_bs},
       token,
       op,
       {:tracked_handle, owner},
       from,
-      @default_pending_timeout
+      pending_timeout
     )
   end
 
-  defp dispatch_tracked_handle(state, _from, _op, _owner, {:error, reason, next_bs}) do
+  defp dispatch_tracked_handle(
+         state,
+         _from,
+         _op,
+         _owner,
+         _pending_timeout,
+         {:error, reason, next_bs}
+       ) do
     {:reply, {:error, reason}, %{state | backend_state: next_bs}}
   end
 
@@ -687,10 +791,12 @@ defmodule Zeroconf.Server do
     if Map.has_key?(state.pending, token) do
       {:reply, {:error, Error.new(:invalid_state, {:duplicate_pending_token, token})}, state}
     else
+      pending_id = make_ref()
       mon_ref = Process.monitor(caller_pid)
-      timer_ref = start_pending_timer(token, timeout)
+      timer_ref = start_pending_timer(pending_id, token, timeout)
 
       entry = %{
+        id: pending_id,
         token: token,
         op: op,
         kind: kind,
@@ -830,20 +936,34 @@ defmodule Zeroconf.Server do
   defp complete_pending(state, token, result) do
     case take_pending(state, token) do
       :error ->
-        next_bs = cancel_late_handle(result, state.backend, state.backend_state)
+        next_bs = cancel_late_handle(result, state.registry, state.backend, state.backend_state)
         %{state | backend_state: next_bs}
 
       {:ok, entry, next_state} ->
         cancel_timer_safe(entry.timer_ref)
         Process.demonitor(entry.mon_ref, [:flush])
-        deliver_pending_reply(next_state, entry, result)
+        {caller_pid, _tag} = entry.from
+
+        if alive_local?(caller_pid) do
+          deliver_pending_reply(next_state, entry, result)
+        else
+          next_bs =
+            cancel_late_handle(
+              result,
+              next_state.registry,
+              next_state.backend,
+              next_state.backend_state
+            )
+
+          %{next_state | backend_state: next_bs}
+        end
     end
   end
 
   defp deliver_pending_reply(
          state,
          %{kind: {:register_service, owner}, from: from},
-         {:ok, backend_ref, %Service{} = service}
+         {:service_registered, backend_ref, %Service{} = service}
        ) do
     if alive_local?(owner) do
       case track_handle(state, backend_ref, owner) do
@@ -856,7 +976,9 @@ defmodule Zeroconf.Server do
           unchanged_state
       end
     else
-      {:ok, next_bs} = state.backend.cancel(backend_ref, state.backend_state)
+      next_bs =
+        cancel_untracked_handle(backend_ref, state.registry, state.backend, state.backend_state)
+
       GenServer.reply(from, {:error, Error.new(:invalid_state, :owner_down)})
       %{state | backend_state: next_bs}
     end
@@ -865,7 +987,7 @@ defmodule Zeroconf.Server do
   defp deliver_pending_reply(
          state,
          %{kind: {:tracked_handle, owner}, from: from},
-         {:ok, backend_ref}
+         {:handle, backend_ref}
        ) do
     if alive_local?(owner) do
       case track_handle(state, backend_ref, owner) do
@@ -878,18 +1000,34 @@ defmodule Zeroconf.Server do
           unchanged_state
       end
     else
-      {:ok, next_bs} = state.backend.cancel(backend_ref, state.backend_state)
+      next_bs =
+        cancel_untracked_handle(backend_ref, state.registry, state.backend, state.backend_state)
+
       GenServer.reply(from, {:error, Error.new(:invalid_state, :owner_down)})
       %{state | backend_state: next_bs}
     end
   end
 
-  defp deliver_pending_reply(state, %{kind: :plain, from: from}, {:ok, value}) do
-    GenServer.reply(from, {:ok, value})
+  defp deliver_pending_reply(
+         state,
+         %{kind: {:value, :resolve_service}, from: from},
+         {:value, %Service{} = service}
+       ) do
+    GenServer.reply(from, {:ok, service})
     state
   end
 
-  defp deliver_pending_reply(state, %{kind: :plain, from: from}, :ok) do
+  defp deliver_pending_reply(
+         state,
+         %{kind: {:value, :resolve_address}, from: from},
+         {:value, hostname}
+       )
+       when is_binary(hostname) do
+    GenServer.reply(from, {:ok, hostname})
+    state
+  end
+
+  defp deliver_pending_reply(state, %{kind: :ok, from: from}, :ok) do
     GenServer.reply(from, :ok)
     state
   end
@@ -900,7 +1038,7 @@ defmodule Zeroconf.Server do
   end
 
   defp deliver_pending_reply(state, %{from: from}, unexpected) do
-    next_bs = cancel_late_handle(unexpected, state.backend, state.backend_state)
+    next_bs = cancel_late_handle(unexpected, state.registry, state.backend, state.backend_state)
 
     GenServer.reply(
       from,
@@ -910,20 +1048,26 @@ defmodule Zeroconf.Server do
     %{state | backend_state: next_bs}
   end
 
-  defp cancel_late_handle({:ok, handle, %Service{}}, backend, bs) do
-    {:ok, next_bs} = backend.cancel(handle, bs)
-    next_bs
+  defp cancel_late_handle({:service_registered, handle, %Service{}}, registry, backend, bs) do
+    cancel_untracked_handle(handle, registry, backend, bs)
   end
 
-  defp cancel_late_handle({:ok, %Service{}}, _backend, bs), do: bs
-  defp cancel_late_handle({:ok, hostname}, _backend, bs) when is_binary(hostname), do: bs
-
-  defp cancel_late_handle({:ok, handle}, backend, bs) do
-    {:ok, next_bs} = backend.cancel(handle, bs)
-    next_bs
+  defp cancel_late_handle({:handle, handle}, registry, backend, bs) do
+    cancel_untracked_handle(handle, registry, backend, bs)
   end
 
-  defp cancel_late_handle(_other, _backend, bs), do: bs
+  defp cancel_late_handle(_other, _registry, _backend, bs), do: bs
+
+  defp cancel_untracked_handle(handle, registry, backend, bs) do
+    case Registry.lookup_by_backend_ref(registry, handle) do
+      {:ok, _entry} ->
+        bs
+
+      :error ->
+        {:ok, next_bs} = backend.cancel(handle, bs)
+        next_bs
+    end
+  end
 
   defp fail_all_pending(state, error) do
     fail_pending_list(reverse_list(state.pending_order, []), state.pending, error)
@@ -979,10 +1123,10 @@ defmodule Zeroconf.Server do
     node(pid) == node() and Process.alive?(pid)
   end
 
-  defp start_pending_timer(_token, :infinity), do: nil
+  defp start_pending_timer(_pending_id, _token, :infinity), do: nil
 
-  defp start_pending_timer(token, ms) when is_integer(ms) and ms >= 0 do
-    Process.send_after(self(), {:zeroconf_pending_timeout, token}, ms)
+  defp start_pending_timer(pending_id, token, ms) when is_integer(ms) and ms >= 0 do
+    Process.send_after(self(), {:zeroconf_pending_timeout, pending_id, token}, ms)
   end
 
   defp cancel_timer_safe(nil), do: :ok

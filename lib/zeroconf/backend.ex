@@ -29,7 +29,13 @@ defmodule Zeroconf.Backend do
   @typedoc "Opaque backend-specific resource handle mapped 1-to-1 with a public `reference()`."
   @type handle :: term()
 
-  @typedoc "Opaque token identifying an in-flight asynchronous backend request."
+  @typedoc """
+  Opaque token identifying an in-flight asynchronous backend request.
+
+  Backends must generate a fresh, never-reused token per pending request for the
+  lifetime of the server (for example `make_ref/0` or a strictly monotonic
+  integer counter).
+  """
   @type token :: term()
 
   @typedoc "Error returned by publishing callbacks; `:collision` indicates a name/record conflict."
@@ -52,25 +58,26 @@ defmodule Zeroconf.Backend do
           | {:error, Error.t()}
 
   @typedoc """
-  Completion payload emitted in `{:pending_reply, token, result}` for an
-  asynchronous request previously started with `{:pending, token, state}`.
+  Explicitly tagged completion payload emitted in `{:pending_reply, token, result}`
+  for an asynchronous request previously started with `{:pending, token, state}`.
 
-  The shape matches the originating callback:
+  Distinct tags keep handle-carrying completions unambiguous for arbitrary
+  `t:handle/0` terms (including binaries):
 
-    * `c:register_service/2` — `{:ok, handle(), Service.t()}` or `{:error, publish_error()}`
+    * `c:register_service/2` — `{:service_registered, handle(), Service.t()}` or
+      `{:error, publish_error()}`
     * `c:register_alias/4`, `c:register_record/3`, `c:browse_services/3`,
       `c:browse_service_types/2`, `c:browse_domains/2`, `c:watch_record/4`,
-      `c:watch_host/3` — `{:ok, handle()}` or `{:error, publish_error() | Error.t()}`
-    * `c:resolve_service_meta/3` — `{:ok, Service.t()}` or `{:error, Error.t()}`
-    * `c:resolve_address/3` — `{:ok, String.t()}` or `{:error, Error.t()}`
+      `c:watch_host/3` — `{:handle, handle()}` or `{:error, publish_error() | Error.t()}`
+    * `c:resolve_service_meta/3` — `{:value, Service.t()}` or `{:error, Error.t()}`
+    * `c:resolve_address/3` — `{:value, String.t()}` or `{:error, Error.t()}`
     * `c:update_service_txt/3`, `c:update_record/4`, `c:reconfirm_record/2` —
       `:ok` or `{:error, Error.t()}`
   """
   @type pending_result ::
-          {:ok, handle(), Service.t()}
-          | {:ok, handle()}
-          | {:ok, Service.t()}
-          | {:ok, String.t()}
+          {:service_registered, handle(), Service.t()}
+          | {:handle, handle()}
+          | {:value, Service.t() | String.t()}
           | :ok
           | {:error, publish_error() | Error.t()}
 

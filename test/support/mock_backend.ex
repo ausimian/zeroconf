@@ -161,15 +161,19 @@ defmodule Zeroconf.Test.MockBackend do
   def watch_record(name, rr_type, opts, state) do
     notify(state, {:watch_record, name, rr_type, opts})
 
-    case Keyword.get(state.opts, :watch_record_error) do
-      nil ->
-        {id, next_state} = alloc_handle(state)
-        notify(next_state, {:handle_allocated, :watch_record, id, name, rr_type, opts})
-        maybe_schedule_script(state, :watch_record_events, id)
-        {:ok, id, next_state}
+    if pending_op?(state, :watch_record) do
+      start_pending(state, :watch_record, {name, rr_type, opts})
+    else
+      case Keyword.get(state.opts, :watch_record_error) do
+        nil ->
+          {id, next_state} = alloc_handle(state)
+          notify(next_state, {:handle_allocated, :watch_record, id, name, rr_type, opts})
+          maybe_schedule_script(state, :watch_record_events, id)
+          {:ok, id, next_state}
 
-      err ->
-        {:error, err, state}
+        err ->
+          {:error, err, state}
+      end
     end
   end
 
@@ -211,15 +215,19 @@ defmodule Zeroconf.Test.MockBackend do
   def watch_host(hostname, opts, state) do
     notify(state, {:watch_host, hostname, opts})
 
-    case Keyword.get(state.opts, :watch_host_error) do
-      nil ->
-        {id, next_state} = alloc_handle(state)
-        notify(next_state, {:handle_allocated, :watch_host, id, hostname, opts})
-        maybe_schedule_script(state, :watch_host_events, id)
-        {:ok, id, next_state}
+    if pending_op?(state, :watch_host) do
+      start_pending(state, :watch_host, {hostname, opts})
+    else
+      case Keyword.get(state.opts, :watch_host_error) do
+        nil ->
+          {id, next_state} = alloc_handle(state)
+          notify(next_state, {:handle_allocated, :watch_host, id, hostname, opts})
+          maybe_schedule_script(state, :watch_host_events, id)
+          {:ok, id, next_state}
 
-      err ->
-        {:error, err, state}
+        err ->
+          {:error, err, state}
+      end
     end
   end
 
@@ -319,8 +327,15 @@ defmodule Zeroconf.Test.MockBackend do
   end
 
   defp start_pending(state, op, info) do
-    token = {:pending_token, state.next_token}
-    next_state = %{state | next_token: state.next_token + 1}
+    {token, next_state} =
+      case Keyword.get(state.opts, :fixed_token) do
+        nil ->
+          {{:pending_token, state.next_token}, %{state | next_token: state.next_token + 1}}
+
+        fixed ->
+          {fixed, state}
+      end
+
     notify(next_state, {:pending_started, op, token, info})
     {:pending, token, next_state}
   end

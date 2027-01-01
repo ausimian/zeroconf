@@ -11,10 +11,17 @@ defmodule Zeroconf.ServerLawBackend do
     {:ok,
      %{
        next_id: 1,
+       next_token: 1,
        active: [],
        cancelled: [],
        cancel_count: 0,
-       double_cancel?: false
+       double_cancel?: false,
+       pending_active: [],
+       pending_completed: [],
+       pending_cancelled: [],
+       pending_late_sent: [],
+       pending_cancel_count: 0,
+       double_pending_cancel?: false
      }}
   end
 
@@ -63,6 +70,13 @@ defmodule Zeroconf.ServerLawBackend do
   def update_record(_handle, _rdata, _opts, state), do: {:ok, state}
 
   @impl Zeroconf.Backend
+  def browse_services("_async._tcp", _opts, state) do
+    token = state.next_token
+
+    {:pending, token,
+     %{state | next_token: token + 1, pending_active: [token | state.pending_active]}}
+  end
+
   def browse_services(_type, _opts, state) do
     id = state.next_id
     {:ok, id, %{state | next_id: id + 1, active: [id | state.active]}}
@@ -116,8 +130,60 @@ defmodule Zeroconf.ServerLawBackend do
   end
 
   @impl Zeroconf.Backend
+  def cancel_pending(token, state) do
+    if mem?(state.pending_cancelled, token) do
+      {:ok,
+       %{
+         state
+         | double_pending_cancel?: true,
+           pending_cancel_count: state.pending_cancel_count + 1
+       }}
+    else
+      {:ok,
+       %{
+         state
+         | pending_active: remove(state.pending_active, token),
+           pending_cancelled: [token | state.pending_cancelled],
+           pending_cancel_count: state.pending_cancel_count + 1
+       }}
+    end
+  end
+
+  @impl Zeroconf.Backend
   def handle_info({:fake_backend_event, id, payload}, state) do
     {:ok, [{:event, id, payload}], state}
+  end
+
+  def handle_info({:fake_pending_handle, token, handle}, state) do
+    cond do
+      mem?(state.pending_active, token) ->
+        next_state = %{
+          state
+          | pending_active: remove(state.pending_active, token),
+            pending_completed: [token | state.pending_completed],
+            active: [handle | state.active]
+        }
+
+        {:ok, [{:pending_reply, token, {:handle, handle}}], next_state}
+
+      mem?(state.pending_completed, token) and mem?(state.active, handle) ->
+        # Duplicate completion while handle is still active in the backend.
+        {:ok, [{:pending_reply, token, {:handle, handle}}], state}
+
+      mem?(state.pending_cancelled, token) and not mem?(state.pending_late_sent, token) ->
+        # Single late completion arriving after cancel_pending/2 (allocates a handle that
+        # Zeroconf.Server must immediately cancel via backend.cancel/2).
+        next_state = %{
+          state
+          | pending_late_sent: [token | state.pending_late_sent],
+            active: [handle | state.active]
+        }
+
+        {:ok, [{:pending_reply, token, {:handle, handle}}], next_state}
+
+      true ->
+        {:ok, [], state}
+    end
   end
 
   def handle_info(_msg, state) do
@@ -129,6 +195,11 @@ defmodule Zeroconf.ServerLawBackend do
 
   def emit(server, id, payload) do
     Kernel.send(server, {:fake_backend_event, id, payload})
+    :ok
+  end
+
+  def emit_pending_handle(server, token, handle) do
+    Kernel.send(server, {:fake_pending_handle, token, handle})
     :ok
   end
 
@@ -161,6 +232,10 @@ defmodule Zeroconf.ServerLawCollector do
   end
 
   @impl Lynx.Collector
+  def collect({:call, {:with_timeout, _timeout, inner}, reply, from}, history) do
+    collect({:call, inner, reply, from}, history)
+  end
+
   def collect({:call, {:register_service, _opts}, {:ok, _ref, _svc}, _from}, history) do
     %{history | registered: history.registered + 1}
   end
@@ -573,6 +648,84 @@ defmodule Zeroconf.ServerLawEventDriver do
   end
 end
 
+defmodule Zeroconf.ServerLawPendingClient do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Zeroconf.{Error, Server}
+
+  @impl Lynx.Client
+  def init(%{server: server}, mode) do
+    %{server: server, mode: mode, outcome: :none}
+  end
+
+  @impl Lynx.Client
+  def turn(%{server: server, mode: :timeout_or_complete} = state) do
+    # Call with `:infinity` on the client side so Lynx isolates the server-side
+    # `10` ms pending timer (Lynx models finite call timeouts abstractly without
+    # wall-clock ordering between 10 ms and 1010 ms).
+    outcome =
+      case GenServer.call(
+             server,
+             {:with_timeout, 10, {:browse_services, "_async._tcp", []}},
+             :infinity
+           ) do
+        {:ok, ref} ->
+          :ok = Server.cancel(server, ref, :infinity)
+          {:error, :not_found} = Server.cancel(server, ref, :infinity)
+          :ok
+
+        {:error, %Error{reason: :timeout, detail: :browse_services}} ->
+          :ok
+      end
+
+    {:stop, :normal, %{state | outcome: outcome}}
+  end
+
+  def turn(%{server: server, mode: :caller_crash} = state) do
+    tag = make_ref()
+
+    Kernel.send(
+      server,
+      {:"$gen_call", {self(), tag},
+       {:with_timeout, :infinity, {:browse_services, "_async._tcp", []}}}
+    )
+
+    {:stop, :crashed, %{state | outcome: :crashed}}
+  end
+end
+
+defmodule Zeroconf.ServerLawPendingDriver do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Zeroconf.ServerLawBackend
+
+  @impl Lynx.Client
+  def init(%{server: server}, _arg) do
+    %{server: server}
+  end
+
+  @impl Lynx.Client
+  def turn(%{server: server} = state) do
+    choices do
+      :deliver_once ->
+        :ok = ServerLawBackend.emit_pending_handle(server, 1, "/async/1")
+        {:stop, :normal, state}
+
+      :deliver_duplicate ->
+        :ok = ServerLawBackend.emit_pending_handle(server, 1, "/async/1")
+        :ok = ServerLawBackend.emit_pending_handle(server, 1, "/async/1")
+        {:stop, :normal, state}
+
+      :no_reply ->
+        {:stop, :normal, state}
+    end
+  end
+end
+
 defmodule Zeroconf.ServerLawsTest do
   use ExUnit.Case, async: false
   use Lynx.Case
@@ -586,6 +739,8 @@ defmodule Zeroconf.ServerLawsTest do
     ServerLawCollector,
     ServerLawEventDriver,
     ServerLawOwnerClient,
+    ServerLawPendingClient,
+    ServerLawPendingDriver,
     ServerLawReachClient,
     ServerLawSharedOwnerClient
   }
@@ -600,6 +755,7 @@ defmodule Zeroconf.ServerLawsTest do
     bs = state.backend_state
 
     not bs.double_cancel? and
+      not bs.double_pending_cancel? and
       not history.bad_reply? and
       map_size(reg.refs) == map_size(reg.backend_refs) and
       map_size(reg.owners) == map_size(reg.monitors) and
@@ -607,6 +763,20 @@ defmodule Zeroconf.ServerLawsTest do
       map_size(state.pending) == list_length(state.pending_order, 0) and
       map_size(reg.refs) == list_length(bs.active, 0) and
       bs.cancel_count <= history.registered
+  end
+
+  @doc false
+  def pending_invariant?(state, history) do
+    reg = state.registry
+    bs = state.backend_state
+
+    not bs.double_cancel? and
+      not bs.double_pending_cancel? and
+      not history.bad_reply? and
+      map_size(reg.refs) == map_size(reg.backend_refs) and
+      map_size(reg.owners) == map_size(reg.monitors) and
+      map_size(state.pending) == map_size(state.pending_monitors) and
+      map_size(state.pending) == list_length(state.pending_order, 0)
   end
 
   @doc false
@@ -624,9 +794,36 @@ defmodule Zeroconf.ServerLawsTest do
           map_size(state.pending_monitors) == 0 and
           state.pending_order == [] and
           bs.active == [] and
+          bs.pending_active == [] and
           not bs.double_cancel? and
+          not bs.double_pending_cancel? and
           not history.bad_reply? and
           bs.cancel_count == history.registered
+
+      _other ->
+        false
+    end
+  end
+
+  @doc false
+  def pending_settled_cleanly?(servers) do
+    case servers do
+      [%{state: state, history: history}] ->
+        reg = state.registry
+        bs = state.backend_state
+
+        map_size(reg.refs) == 0 and
+          map_size(reg.backend_refs) == 0 and
+          map_size(reg.owners) == 0 and
+          map_size(reg.monitors) == 0 and
+          map_size(state.pending) == 0 and
+          map_size(state.pending_monitors) == 0 and
+          state.pending_order == [] and
+          bs.active == [] and
+          bs.pending_active == [] and
+          not bs.double_cancel? and
+          not bs.double_pending_cancel? and
+          not history.bad_reply?
 
       _other ->
         false
@@ -654,13 +851,14 @@ defmodule Zeroconf.ServerLawsTest do
     dynamic &ServerLawBackend.watch_host/3
     dynamic &ServerLawBackend.resolve_address/3
     dynamic &ServerLawBackend.cancel/2
+    dynamic &ServerLawBackend.cancel_pending/2
     dynamic &ServerLawBackend.handle_info/2
     dynamic &ServerLawBackend.terminate/2
 
     # Universally quantified Lean-kernel theorem (no `trust: :native`):
-    # Cancelling any unknown ref on any server state returns
-    # `{:reply, {:error, :not_found}, state}` with exact state preservation
-    # and zero side effects.
+    # Cancelling any unknown ref on any server state (with arbitrary pending
+    # state) returns `{:reply, {:error, :not_found}, state}` with exact state
+    # preservation and zero side effects.
     law cancel_unknown_returns_not_found_without_mutating_state(
           backend,
           backend_state,
@@ -668,6 +866,9 @@ defmodule Zeroconf.ServerLawsTest do
           backend_refs,
           monitors,
           owners,
+          pending,
+          pending_monitors,
+          pending_order,
           caller,
           ref
         ),
@@ -686,14 +887,17 @@ defmodule Zeroconf.ServerLawsTest do
             state = %Server{
               backend: backend,
               backend_state: backend_state,
-              registry: reg
+              registry: reg,
+              pending: pending,
+              pending_monitors: pending_monitors,
+              pending_order: pending_order
             }
 
             Server.handle_call({:cancel, ref}, caller, state) ===
               {:reply, {:error, :not_found}, state}
           ),
         proof: ~LEAN"""
-        exact ServerProofs.cancel_unknown_law backend backend_state refs backend_refs monitors owners caller ref requires
+        exact ServerProofs.cancel_unknown_law backend backend_state refs backend_refs monitors owners pending pending_monitors pending_order caller ref requires
         """
 
     # Reachability, post-cancel suppression, unknown/duplicate cancel idempotency,
@@ -792,6 +996,51 @@ defmodule Zeroconf.ServerLawsTest do
         server: server_invariant?(state, history)
       ],
       ensures: settled_cleanly?(servers.server),
+      trust: :native,
+      proof: ~LEAN"""
+      zeroconf_server_check
+      """
+
+    # Asynchronous pending lifecycle across completion, duplicate completion on
+    # a live binary handle, finite deadline expiry, and late reply races.
+    server_law server_async_pending_timeout_and_duplicate_completion,
+      servers: [
+        server: {Server, @server_opts}
+      ],
+      clients: [
+        client: {ServerLawPendingClient, :timeout_or_complete},
+        driver: {ServerLawPendingDriver, nil}
+      ],
+      bound: [turns: 2, instances: 1],
+      history: {ServerLawCollector, nil},
+      invariants: [
+        server: pending_invariant?(state, history)
+      ],
+      ensures:
+        match?([%{state: %{outcome: :ok}}], clients.client) and
+          pending_settled_cleanly?(servers.server),
+      trust: :native,
+      proof: ~LEAN"""
+      zeroconf_server_check
+      """
+
+    # Caller crash racing with asynchronous pending handle completion and
+    # duplicate delivery. Proves dead callers never leak pending entries,
+    # monitors, or orphaned binary handles, and never double-cancel.
+    server_law server_async_pending_caller_crash_and_late_handle,
+      servers: [
+        server: {Server, @server_opts}
+      ],
+      clients: [
+        client: {ServerLawPendingClient, :caller_crash},
+        driver: {ServerLawPendingDriver, nil}
+      ],
+      bound: [turns: 2, instances: 1],
+      history: {ServerLawCollector, nil},
+      invariants: [
+        server: pending_invariant?(state, history)
+      ],
+      ensures: pending_settled_cleanly?(servers.server),
       trust: :native,
       proof: ~LEAN"""
       zeroconf_server_check

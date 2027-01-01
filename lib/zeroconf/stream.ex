@@ -83,11 +83,16 @@ defmodule Zeroconf.Stream do
 
     Stream.resource(
       fn ->
-        start_watch(server, timeout, fn target ->
-          Server.watch_host(target, hostname,
-            family: family,
-            interface_index: interface_index,
-            owner: self()
+        start_watch(server, timeout, fn target, watch_timeout ->
+          Server.watch_host(
+            target,
+            hostname,
+            [
+              family: family,
+              interface_index: interface_index,
+              owner: self()
+            ],
+            watch_timeout
           )
         end)
       end,
@@ -124,11 +129,17 @@ defmodule Zeroconf.Stream do
 
     Stream.resource(
       fn ->
-        start_watch(server, timeout, fn target ->
-          Server.watch_record(target, name, rr_type,
-            class: rr_class,
-            interface_index: interface_index,
-            owner: self()
+        start_watch(server, timeout, fn target, watch_timeout ->
+          Server.watch_record(
+            target,
+            name,
+            rr_type,
+            [
+              class: rr_class,
+              interface_index: interface_index,
+              owner: self()
+            ],
+            watch_timeout
           )
         end)
       end,
@@ -150,7 +161,7 @@ defmodule Zeroconf.Stream do
         deadline = deadline_for(timeout)
         mon = Process.monitor(target)
 
-        case start_watch_safe(target, start_fun) do
+        case start_watch_safe(target, remaining_ms(deadline), start_fun) do
           {:ok, ref} ->
             {:active, target, ref, mon, deadline, MapSet.new()}
 
@@ -168,8 +179,8 @@ defmodule Zeroconf.Stream do
     end
   end
 
-  defp start_watch_safe(target, start_fun) do
-    case start_fun.(target) do
+  defp start_watch_safe(target, watch_timeout, start_fun) do
+    case start_fun.(target, watch_timeout) do
       {:ok, ref} -> {:ok, ref}
       {:error, %Error{reason: :invalid_option} = err} -> {:invalid_option, err}
       {:error, _reason} -> :error
