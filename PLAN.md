@@ -30,21 +30,21 @@ and [`zeroconf_avahi`](https://github.com/ausimian/zeroconf_avahi)).
 
 ---
 
-## Phase 2 — Layer 0 & Layer 1 (Structs, Codecs & Registry Machine)
+## Phase 2 — Layer 0 & Layer 1 (Structs, Codecs & Registry Machine) (Complete)
 
-1. **Layer 0**: `Zeroconf.Error`, `Zeroconf.Instance`, `Zeroconf.Service`,
-   `Zeroconf.Record`.
-2. **Layer 1**:
-   - `Zeroconf.Codec.Txt` — RFC 6763 `[String.t() | {String.t(), binary()}]`
-     encode/decode.
-   - `Zeroconf.Codec.DnsName` — label escaping/unescaping (`.`, `\`, `\DDD`)
-     and validation.
-   - `Zeroconf.Codec.Rdata` — `A` / `AAAA` `:inet.ip_address()` ↔ 4/16-byte
-     binary codecs.
-   - `Zeroconf.Machine.Registry` — pure ref/backend_ref/owner/monitor state
-     machine.
-3. Unit tests + Lynx `pure` laws (`codec_laws_test.exs`,
-   `registry_laws_test.exs`).
+- [x] **Layer 0**: `Zeroconf.Error`, `Zeroconf.Instance`, `Zeroconf.Service`,
+      `Zeroconf.Record`.
+- [x] **Layer 1**:
+  - `Zeroconf.Codec.Txt` — RFC 6763 `[String.t() | {String.t(), binary()}]`
+    encode/decode.
+  - `Zeroconf.Codec.DnsName` — label escaping/unescaping (`.`, `\`, `\DDD`)
+    and validation.
+  - `Zeroconf.Codec.Rdata` — `A` / `AAAA` `:inet.ip_address()` ↔ 4/16-byte
+    binary codecs.
+  - `Zeroconf.Machine.Registry` — pure ref/backend_ref/owner/monitor state
+    machine.
+- [x] Unit tests + Lynx `pure` laws (`codec_laws_test.exs`,
+      `registry_laws_test.exs`).
 
 ---
 

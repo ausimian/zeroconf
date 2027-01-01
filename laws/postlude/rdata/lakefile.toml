@@ -1,0 +1,16 @@
+name = "ZeroconfRdata"
+defaultTargets = ["RdataProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Zeroconf.CodecLawsTest/laws-Codec.Rdata"
+leanOptions = { linter.unusedVariables = false }
+roots = ["Elixir.Zeroconf.Error", "Elixir.Zeroconf.Codec.Rdata", "Elixir.Zeroconf.CodecLawsTest"]
+
+[[lean_lib]]
+name = "RdataProofs"
+roots = ["RdataProofs"]

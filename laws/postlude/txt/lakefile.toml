@@ -1,0 +1,22 @@
+name = "ZeroconfTxt"
+defaultTargets = ["TxtProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Zeroconf.CodecLawsTest/laws-Codec.Txt"
+leanOptions = { linter.unusedVariables = false }
+roots = ["Erlang.lists"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Zeroconf.CodecLawsTest/laws-Codec.Txt"
+leanOptions = { linter.unusedVariables = false }
+roots = ["Elixir.Zeroconf.Error", "Elixir.Zeroconf.Codec.Txt", "Elixir.Zeroconf.CodecLawsTest"]
+
+[[lean_lib]]
+name = "TxtProofs"
+roots = ["TxtProofs"]
