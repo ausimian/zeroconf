@@ -152,7 +152,9 @@ defmodule Zeroconf.CodecLawsTest do
       """
 
     law txt_encode_decode_roundtrip(entries),
-      requires: Zeroconf.CodecLawsTest.valid_txt_list?(entries),
+      requires:
+        Zeroconf.CodecLawsTest.valid_txt_list?(entries) and
+          Txt.wire_length(entries) <= 65_535,
       ensures:
         (case Txt.encode(entries) do
            {:ok, bin} -> Txt.decode(bin) === {:ok, entries}
@@ -163,7 +165,9 @@ defmodule Zeroconf.CodecLawsTest do
       """
 
     law txt_encode_entries_decode_entries_roundtrip(entries),
-      requires: Zeroconf.CodecLawsTest.valid_txt_list?(entries),
+      requires:
+        Zeroconf.CodecLawsTest.valid_txt_list?(entries) and
+          Txt.wire_length(entries) <= 65_535,
       ensures:
         (case Txt.encode_entries(entries) do
            {:ok, raws} -> Txt.decode_entries(raws) === {:ok, entries}
@@ -171,6 +175,17 @@ defmodule Zeroconf.CodecLawsTest do
          end),
       proof: ~LEAN"""
       exact TxtProofs.txt_encode_entries_decode_entries_roundtrip entries requires
+      """
+
+    law txt_rejects_oversized_record(entries),
+      requires:
+        Zeroconf.CodecLawsTest.valid_txt_list?(entries) and
+          Txt.wire_length(entries) > 65_535,
+      ensures:
+        Txt.encode(entries) === {:error, Error.new(:invalid_txt, :txt_too_long)} and
+          Txt.encode_entries(entries) === {:error, Error.new(:invalid_txt, :txt_too_long)},
+      proof: ~LEAN"""
+      exact TxtProofs.txt_rejects_oversized_record entries requires
       """
 
     law txt_decode_total(bin),

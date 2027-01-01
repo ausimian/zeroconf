@@ -156,6 +156,43 @@ defmodule Zeroconf.ServerTest do
       refute_receive {:mock_backend, {:register_service, _}}
     end
 
+    test "rejects aggregate oversized TXT records before hitting backend" do
+      server = start_server()
+      max_entry = {"k", :binary.copy(<<?x>>, 253)}
+      exact_limit = List.duplicate(max_entry, 255) ++ [{"k", :binary.copy(<<?x>>, 252)}]
+      over_by_one = List.duplicate(max_entry, 256)
+
+      assert {:error, %Error{reason: :invalid_txt, detail: :txt_too_long}} =
+               Server.register_service(server,
+                 name: "App",
+                 type: "_http._tcp",
+                 port: 80,
+                 txt: over_by_one
+               )
+
+      refute_receive {:mock_backend, {:register_service, _}}
+
+      assert {:ok, ref, _service} =
+               Server.register_service(server,
+                 name: "App",
+                 type: "_http._tcp",
+                 port: 80,
+                 txt: exact_limit
+               )
+
+      assert_receive {:mock_backend, {:register_service, _}}
+
+      assert {:error, %Error{reason: :invalid_txt, detail: :txt_too_long}} =
+               Server.update_service_txt(server, ref, over_by_one)
+
+      refute_receive {:mock_backend, {:update_service_txt, _, _}}
+
+      assert :ok = Server.update_service_txt(server, ref, exact_limit)
+      assert_receive {:mock_backend, {:update_service_txt, _, ^exact_limit}}
+
+      assert :ok = Server.cancel(server, ref)
+    end
+
     test "rejects improper and non-keyword opts without crashing the server" do
       server = start_server()
 

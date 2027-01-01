@@ -9,6 +9,9 @@ defmodule Zeroconf.Codec.Txt do
     * `{"key", ""}` encodes `"key="` and decodes back to `{"key", ""}`.
     * `{"key", value}` splits on the first `=` and preserves arbitrary binary values verbatim.
     * Per RFC 6763 §6.4, keys must be non-empty printable US-ASCII (`0x20..0x7E`) excluding `=`.
+    * Individual entries are limited to `255` bytes (excluding the length prefix), and the
+      aggregate wire RDATA length (including each entry's 1-byte length prefix) is limited to
+      `65_535` bytes (the 16-bit DNS RDLENGTH maximum, matching Bonjour's frame limit).
     * Per RFC 6763 §6.1 and §6.4, an empty TXT record encodes to the canonical single zero byte
       (`<<0>>`), while decoding treats `<<>>`, `<<0>>`, empty segments, `"=..."` segments, and
       segments with non-printable-ASCII keys as ignored entries.
@@ -18,11 +21,23 @@ defmodule Zeroconf.Codec.Txt do
   alias Zeroconf.Service
 
   @max_entry_bytes 255
+  @max_txt_bytes 65_535
+
+  @doc """
+  Returns the RFC 6763 wire RDATA byte length of a list of valid TXT entries,
+  including each entry's 1-byte length prefix (and `1` for the canonical single
+  zero byte `<<0>>` of an empty TXT record).
+  """
+  @spec wire_length(Service.txt()) :: pos_integer()
+  def wire_length([]), do: 1
+  def wire_length([_ | _] = entries), do: wire_length_acc(entries, 0)
 
   @doc """
   Encodes a list of TXT entries into RFC 6763 length-prefixed wire RDATA.
 
   An empty list encodes as the canonical single zero byte `<<0>>`.
+  Rejects records whose total wire length exceeds `65_535` bytes (the 16-bit
+  DNS RDLENGTH maximum) with `{:error, %Zeroconf.Error{reason: :invalid_txt, detail: :txt_too_long}}`.
   """
   @spec encode(Service.txt()) :: {:ok, binary()} | {:error, Error.t()}
   def encode([]), do: {:ok, <<0>>}
@@ -53,21 +68,17 @@ defmodule Zeroconf.Codec.Txt do
   @doc """
   Encodes a list of TXT entries into raw entry binaries without length prefixes
   (as used by Avahi's `aay` TXT representation).
+
+  Enforces the same `65_535`-byte aggregate wire length limit (counting each
+  entry's 1-byte length prefix) as `encode/1`, returning
+  `{:error, %Zeroconf.Error{reason: :invalid_txt, detail: :txt_too_long}}` when
+  exceeded.
   """
   @spec encode_entries(Service.txt()) :: {:ok, [binary()]} | {:error, Error.t()}
   def encode_entries([]), do: {:ok, []}
 
-  def encode_entries([entry | rest]) do
-    case encode_entry(entry) do
-      {:ok, raw} ->
-        case encode_entries(rest) do
-          {:ok, tail} -> {:ok, [raw | tail]}
-          {:error, _} = err -> err
-        end
-
-      {:error, _} = err ->
-        err
-    end
+  def encode_entries([_ | _] = entries) do
+    encode_entries_acc(entries, 0, [])
   end
 
   def encode_entries(_other) do
@@ -153,18 +164,28 @@ defmodule Zeroconf.Codec.Txt do
 
   def valid_key?(_other), do: false
 
-  defp encode_wire([]), do: {:ok, <<>>}
+  defp wire_length_acc([], total), do: total
 
-  defp encode_wire([entry | rest]) do
+  defp wire_length_acc([flag | rest], total) when is_binary(flag) do
+    wire_length_acc(rest, total + 1 + byte_size(flag))
+  end
+
+  defp wire_length_acc([{key, value} | rest], total)
+       when is_binary(key) and is_binary(value) do
+    wire_length_acc(rest, total + 1 + byte_size(key) + 1 + byte_size(value))
+  end
+
+  defp encode_entries_acc([], _size, acc), do: {:ok, :lists.reverse(acc)}
+
+  defp encode_entries_acc([entry | rest], size, acc) do
     case encode_entry(entry) do
       {:ok, raw} ->
-        case encode_wire(rest) do
-          {:ok, tail} ->
-            len = byte_size(raw)
-            {:ok, <<len::8, raw::binary, tail::binary>>}
+        next_size = size + 1 + byte_size(raw)
 
-          {:error, _} = err ->
-            err
+        if next_size > @max_txt_bytes do
+          {:error, Error.new(:invalid_txt, :txt_too_long)}
+        else
+          encode_entries_acc(rest, next_size, [raw | acc])
         end
 
       {:error, _} = err ->
@@ -172,7 +193,34 @@ defmodule Zeroconf.Codec.Txt do
     end
   end
 
-  defp encode_wire(_other) do
+  defp encode_entries_acc(_other, _size, _acc) do
+    {:error, Error.new(:invalid_txt, :invalid_input)}
+  end
+
+  defp encode_wire(entries), do: encode_wire_acc(entries, 0, [])
+
+  defp encode_wire_acc([], _size, acc) do
+    {:ok, :erlang.iolist_to_binary(:lists.reverse(acc))}
+  end
+
+  defp encode_wire_acc([entry | rest], size, acc) do
+    case encode_entry(entry) do
+      {:ok, raw} ->
+        len = byte_size(raw)
+        next_size = size + 1 + len
+
+        if next_size > @max_txt_bytes do
+          {:error, Error.new(:invalid_txt, :txt_too_long)}
+        else
+          encode_wire_acc(rest, next_size, [[len, raw] | acc])
+        end
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp encode_wire_acc(_other, _size, _acc) do
     {:error, Error.new(:invalid_txt, :invalid_input)}
   end
 
