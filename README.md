@@ -36,12 +36,13 @@ end
 
 - [API Design](API_DESIGN.md) — Public Elixir/OTP API, data types, ownership
   model, and `Zeroconf.Backend` contract.
-- [Implementation Plan](PLAN.md) — Phased roadmap for `zeroconf` and its
-  companion backend repositories.
+- [Implementation Plan](https://github.com/ausimian/zeroconf/blob/main/PLAN.md)
+  — Phased roadmap for `zeroconf` and its companion backend repositories.
 - [Lynx Verification Plan](LYNX_PROOF_PLAN.md) — Strictly acyclic layer
   boundaries and Lean 4 formal verification targets via Lynx.
-- [Contributor & Agent Instructions](AGENTS.md) — Workflow, commit attribution,
-  verification commands, and repository conventions.
+- [Contributor & Agent Instructions](https://github.com/ausimian/zeroconf/blob/main/AGENTS.md)
+  — Workflow, commit attribution, verification commands, and repository
+  conventions.
 
 ## License
 
