@@ -65,9 +65,9 @@ and [`zeroconf_avahi`](https://github.com/ausimian/zeroconf_avahi)).
 
 ## Phase 4 — CI & Companion Backend Integration
 
-- GitHub Actions workflow (`.github/workflows/ci.yml`): `mix precommit` on
-  Linux and macOS, `dialyzer` + `docs --warnings-as-errors`, and
-  `mix test.laws` on `ubuntu-22.04` with `lean-toolchain`.
-- Validate `zeroconf_bonjour` and `zeroconf_avahi` against `zeroconf` via
-  `github: "ausimian/zeroconf"` during pre-0.1 development, then publish
-  `zeroconf` first to Hex and switch backends to `{:zeroconf, "~> 0.1"}`.
+- [x] GitHub Actions workflow (`.github/workflows/ci.yml`): `mix precommit` on
+      Linux and macOS, `dialyzer` + `docs --warnings-as-errors`, and
+      `mix test.laws` on `ubuntu-22.04` with `lean-toolchain`.
+- [ ] Validate `zeroconf_bonjour` and `zeroconf_avahi` against `zeroconf` via
+      `github: "ausimian/zeroconf"` during pre-0.1 development, then publish
+      `zeroconf` first to Hex and switch backends to `{:zeroconf, "~> 0.1"}`.

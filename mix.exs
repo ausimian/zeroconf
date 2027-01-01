@@ -101,10 +101,14 @@ defmodule Zeroconf.MixProject do
           Zeroconf.Server
         ],
         Codecs: [
-          Zeroconf.Codec
+          Zeroconf.Codec,
+          Zeroconf.Codec.Txt,
+          Zeroconf.Codec.DnsName,
+          Zeroconf.Codec.Rdata
         ],
         "State Machines": [
-          Zeroconf.Machine
+          Zeroconf.Machine,
+          Zeroconf.Machine.Registry
         ]
       ]
     ]
