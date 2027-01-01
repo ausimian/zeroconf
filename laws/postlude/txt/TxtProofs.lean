@@ -412,35 +412,292 @@ private theorem decode_wire_pos (len_b : UInt8) (rest : List UInt8) (acc : Term)
   · rename_i heq; exact absurd (Term.integer.inj heq) hne0'
   · rfl
 
-private theorem encode_wire_decode_wire (es : List Term)
+private theorem byteArray_append_list (a b : List UInt8) :
+    (⟨a.toArray⟩ : ByteArray) ++ ⟨b.toArray⟩ = ⟨(a ++ b).toArray⟩ :=
+  rfl
+
+private theorem gt_65535_true (a : Nat) (h : 65535 < a) :
+    Erlang.erlang.«>/2» (.integer a) (.integer 65535) = .ok (.atom "true") := by
+  have hc : compare (a : Int) (65535 : Int) = .gt := by
+    change compareOfLessAndEq (a : Int) (65535 : Int) = .gt
+    simp [compareOfLessAndEq, show ¬ (a : Int) < 65535 by omega, show (a : Int) ≠ 65535 by omega]
+  simp [Erlang.erlang.«>/2», hc, Term.true]
+
+private theorem gt_65535_false (a : Nat) (h : a ≤ 65535) :
+    Erlang.erlang.«>/2» (.integer a) (.integer 65535) = .ok (.atom "false") := by
+  have hc : compare (a : Int) (65535 : Int) ≠ .gt := by
+    change compareOfLessAndEq (a : Int) (65535 : Int) ≠ .gt
+    by_cases hlt : (a : Int) < 65535
+    · simp [compareOfLessAndEq, hlt]
+    · have heq : (a : Int) = 65535 := by omega
+      simp [compareOfLessAndEq, heq]
+  simp [Erlang.erlang.«>/2», hc, Term.false]
+
+private theorem le_65535_nat (a : Nat)
+    (h : Erlang.erlang.«=</2» (.integer a) (.integer 65535) = .ok (.atom "true")) :
+    a ≤ 65535 := by
+  by_cases hgt : 65535 < (a : Int)
+  · have hc : compare (a : Int) (65535 : Int) = .gt := by
+      change compareOfLessAndEq (a : Int) (65535 : Int) = .gt
+      simp [compareOfLessAndEq, show ¬ (a : Int) < 65535 by omega, show (a : Int) ≠ 65535 by omega]
+    simp [Erlang.erlang.«=</2», hc, Term.false] at h
+  · omega
+
+private theorem gt_65535_nat (a : Nat)
+    (h : Erlang.erlang.«>/2» (.integer a) (.integer 65535) = .ok (.atom "true")) :
+    65535 < a := by
+  by_cases hgt : 65535 < (a : Int)
+  · omega
+  · have hc : compare (a : Int) (65535 : Int) ≠ .gt := by
+      change compareOfLessAndEq (a : Int) (65535 : Int) ≠ .gt
+      by_cases hlt : (a : Int) < 65535
+      · simp [compareOfLessAndEq, hlt]
+      · have heq : (a : Int) = 65535 := by omega
+        simp [compareOfLessAndEq, heq]
+    simp [Erlang.erlang.«>/2», hc, Term.false] at h
+
+private theorem valid_txt_entry_wire_size (e : Term)
+    (h : Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1» e = .ok Term.true) :
+    ∃ n : Nat,
+      (∀ raw : List UInt8,
+        Elixir.Zeroconf.Codec.Txt.«encode_entry/1» e = .ok (.tuple #[.atom "ok", binOf raw]) →
+        raw.length = n) ∧
+      (∀ (rest : Term) (total : Nat),
+        Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2» (.cons e rest) (.integer total) =
+          Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2» rest (.integer (total + 1 + n : Nat))) := by
+  cases e with
+  | bitstring bytes trailing valid =>
+    have ht0 : trailing = 0 := by
+      rcases trailing with ⟨t, ht⟩
+      cases t with
+      | zero => rfl
+      | succ _ => simp [Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1»] at h
+    subst ht0
+    rcases bytes with ⟨⟨bs⟩⟩
+    refine ⟨bs.length, ?_, ?_⟩
+    · intro raw henc
+      have hsz := byte_size_binOf bs
+      simp [Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1»,
+        Elixir.Zeroconf.Codec.Txt.«valid_key?/1», hsz] at h
+      rcases h with ⟨hge1, hle255, hk_cond⟩
+      have hgt0 : 0 < bs.length := by omega
+      have hvalid : Elixir.Zeroconf.Codec.Txt.«valid_key_bytes?/1» (binOf bs) = .ok Term.true := by
+        simpa [hgt0] using hk_cond
+      have hsz_ne0 : bs.length ≠ 0 := by omega
+      have hnot_gt : ¬ (255 : Int) < bs.length := by omega
+      simp [Elixir.Zeroconf.Codec.Txt.«encode_entry/1», hsz, hsz_ne0, hnot_gt, hvalid,
+        Except.andAlso, Erlang.erlang.«/=/2», Term.true] at henc
+      exact congrArg List.length henc.symm
+    · intro rest total
+      conv => lhs; unfold Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2»
+      have hsz := byte_size_binOf bs
+      simp only [hsz, Erlang.erlang.«+/2», Bind.bind, Except.bind]
+      have hadd : ((total : Int) + 1 + (bs.length : Int)) = ((total + 1 + bs.length : Nat) : Int) := by
+        omega
+      rw [hadd]
+  | tuple elems =>
+    rcases elems with ⟨el⟩
+    match el with
+    | [k, v] =>
+      have hkb : Erlang.erlang.«is_binary/1» k = .ok Term.true := by
+        cases k with
+        | bitstring _ trailing _ =>
+          rcases trailing with ⟨tr, _⟩
+          cases tr with
+          | zero => rfl
+          | succ _ => simp [Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1»] at h
+        | _ => simp [Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1»] at h
+      obtain ⟨ks, rfl⟩ := is_binary_eq_binOf hkb
+      have hvb : Erlang.erlang.«is_binary/1» v = .ok Term.true := by
+        cases v with
+        | bitstring _ trailing _ =>
+          rcases trailing with ⟨tr, _⟩
+          cases tr with
+          | zero => rfl
+          | succ _ => simp [Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1»] at h
+        | _ => simp [Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1»] at h
+      obtain ⟨vs, rfl⟩ := is_binary_eq_binOf hvb
+      refine ⟨ks.length + 1 + vs.length, ?_, ?_⟩
+      · intro raw henc
+        have hksz := byte_size_binOf ks
+        have hvsz := byte_size_binOf vs
+        simp [Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1»,
+          Elixir.Zeroconf.Codec.Txt.«valid_key?/1», hksz, hvsz] at h
+        rcases h with ⟨hvk, htot⟩
+        by_cases hk0 : 0 < ks.length
+        · have hvalid : Elixir.Zeroconf.Codec.Txt.«valid_key_bytes?/1» (binOf ks) = .ok Term.true := by
+            simpa [hk0] using hvk
+          have hk_ne0 : ks.length ≠ 0 := by omega
+          have hnot_gt : ¬ (255 : Int) < (ks.length : Int) + 1 + (vs.length : Int) := by omega
+          have h61 : Term.Bitstring.integerSegment (.integer 61) (.integer 8) 1 Bool.false =
+              .ok (.bitstring ⟨#[(61 : UInt8)]⟩ 0 (Term.Bitstring.valid_aligned _)) :=
+            Term.Bitstring.integerSegment_byte (61 : UInt8)
+          simp [Elixir.Zeroconf.Codec.Txt.«encode_entry/1», hksz, hvsz, hk_ne0, hvalid, hnot_gt,
+            Term.Bitstring.binarySegment_aligned, h61, Except.bind,
+            Term.Bitstring.append_bytes] at henc
+          have := congrArg List.length henc
+          simp at this
+          omega
+        · simp [hk0] at hvk
+      · intro rest total
+        conv => lhs; unfold Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2»
+        have hksz := byte_size_binOf ks
+        have hvsz := byte_size_binOf vs
+        simp only [Erlang.erlang.«is_binary/1», hksz, hvsz,
+          Erlang.erlang.«+/2», Bind.bind, Except.bind, Except.guard, Except.andAlso,
+          Term.true]
+        have hadd :
+            ((total : Int) + 1 + (ks.length : Int) + 1 + (vs.length : Int)) =
+              ((total + 1 + (ks.length + 1 + vs.length) : Nat) : Int) := by
+          omega
+        rw [hadd]
+        rfl
+    | [] | [_] | _ :: _ :: _ :: _ =>
+      simp [Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1»] at h
+  | integer _ | float _ | atom _ | reference _ | function _ _ _ _ _ | pid _ | map _ | nil | cons _ _ =>
+    simp [Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1»] at h
+
+private theorem wire_length_acc_eq_add (es : List Term) (total : Nat)
     (hvalid : ∀ e ∈ es, Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1» e = .ok Term.true) :
-    ∃ wire : List UInt8,
-      Elixir.Zeroconf.Codec.Txt.«encode_wire/1» (Term.list es) = .ok (.tuple #[.atom "ok", binOf wire]) ∧
-      ∀ acc : List Term,
-        Elixir.Zeroconf.Codec.Txt.«decode_wire/2» (binOf wire) (Term.list acc) =
-          .ok (.tuple #[.atom "ok", Term.list (acc.reverse ++ es)]) := by
-  induction es with
+    ∃ delta : Nat,
+      Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2» (Term.list es) (.integer total) =
+        .ok (.integer (total + delta : Nat)) ∧
+      (∀ t : Nat,
+        Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2» (Term.list es) (.integer t) =
+          .ok (.integer (t + delta : Nat))) := by
+  induction es generalizing total with
   | nil =>
-    refine ⟨[], by simp [Elixir.Zeroconf.Codec.Txt.«encode_wire/1»], ?_⟩
-    intro acc
-    simpa using decode_wire_nil acc
+    refine ⟨0, ?_, ?_⟩
+    · simp [Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2»]
+    · intro t; simp [Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2»]
   | cons hd tl ih =>
-    obtain ⟨raw, hlen1, hlen255, henc_hd, hparse_hd⟩ :=
-      encode_entry_of_valid hd (hvalid hd (List.mem_cons_self ..))
-    obtain ⟨tail_wire, henc_tl, hdec_tl⟩ :=
-      ih (fun e he => hvalid e (List.mem_cons_of_mem hd he))
+    obtain ⟨n, _, hstep⟩ := valid_txt_entry_wire_size hd (hvalid hd (List.mem_cons_self ..))
+    obtain ⟨d, _, hd_all⟩ :=
+      ih (total + 1 + n) (fun e he => hvalid e (List.mem_cons_of_mem hd he))
+    refine ⟨1 + n + d, ?_, ?_⟩
+    · simp only [Term.list, hstep (Term.list tl) total, hd_all (total + 1 + n)]
+      congr 2; omega
+    · intro t
+      simp only [Term.list, hstep (Term.list tl) t, hd_all (t + 1 + n)]
+      congr 2; omega
+
+private theorem iolist_to_binary_pairs (xs : List (UInt8 × List UInt8)) :
+    Erlang.erlang.«iolist_to_binary/1»
+        (Term.list (xs.map fun (len_b, raw) => .cons (.integer len_b.toNat) (binOf raw))) =
+      .ok (binOf (xs.flatMap fun (len_b, raw) => len_b :: raw)) := by
+  induction xs with
+  | nil =>
+    exact Erlang.erlang.iolist_to_binary_nil
+  | cons hd tl ih =>
+    rcases hd with ⟨len_b, raw⟩
+    have hraw :
+        Erlang.erlang.«iolist_to_binary/1» (binOf raw) = .ok (binOf raw) :=
+      Erlang.erlang.iolist_to_binary_binary ⟨raw.toArray⟩
+    have hpair :
+        Erlang.erlang.«iolist_to_binary/1» (.cons (.integer len_b.toNat) (binOf raw)) =
+          .ok (binOf (len_b :: raw)) := by
+      have hbc :=
+        Erlang.erlang.iolist_to_binary_byte_cons (len_b.toNat : Int) (binOf raw) ⟨raw.toArray⟩
+          (Int.natCast_nonneg _) (by have := len_b.toNat_lt; omega) hraw
+      rw [Int.toNat_natCast, UInt8.ofNat_toNat] at hbc
+      exact hbc
+    have hjoin :=
+      Erlang.erlang.iolist_to_binary_join
+        (.cons (.integer len_b.toNat) (binOf raw))
+        (Term.list (tl.map fun (b, r) => .cons (.integer b.toNat) (binOf r)))
+        ⟨(len_b :: raw).toArray⟩
+        ⟨(tl.flatMap fun (b, r) => b :: r).toArray⟩
+        hpair ih
+    have hba := byteArray_append_list (len_b :: raw) (tl.flatMap fun (b, r) => b :: r)
+    rw [show Term.list (((len_b, raw) :: tl).map fun (b, r) =>
+          .cons (.integer b.toNat) (binOf r)) =
+          .cons (.cons (.integer len_b.toNat) (binOf raw))
+            (Term.list (tl.map fun (b, r) => .cons (.integer b.toNat) (binOf r))) from rfl]
+    rw [hjoin]
+    simp [List.flatMap_cons, hba]
+
+private def pairsTerms (xs : List (UInt8 × List UInt8)) : List Term :=
+  xs.map fun (len_b, raw) => .cons (.integer len_b.toNat) (binOf raw)
+
+private def pairsBytes (xs : List (UInt8 × List UInt8)) : List UInt8 :=
+  xs.flatMap fun (len_b, raw) => len_b :: raw
+
+private theorem pairsBytes_reverse_append (acc : List (UInt8 × List UInt8)) (hd : UInt8 × List UInt8) :
+    pairsBytes (hd :: acc).reverse = pairsBytes acc.reverse ++ (hd.1 :: hd.2) := by
+  simp [pairsBytes, List.reverse_cons, List.flatMap_append]
+
+private theorem encode_wire_acc_ok (es : List Term) (size : Nat)
+    (acc : List (UInt8 × List UInt8)) (delta : Nat)
+    (hvalid : ∀ e ∈ es, Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1» e = .ok Term.true)
+    (hwl : Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2» (Term.list es) (.integer size) =
+      .ok (.integer (size + delta : Nat)))
+    (hle : size + delta ≤ 65535) :
+    ∃ wire : List UInt8,
+      Elixir.Zeroconf.Codec.Txt.«encode_wire_acc/3» (Term.list es) (.integer size)
+          (Term.list (pairsTerms acc)) =
+        .ok (.tuple #[.atom "ok", binOf (pairsBytes acc.reverse ++ wire)]) ∧
+      ∀ dacc : List Term,
+        Elixir.Zeroconf.Codec.Txt.«decode_wire/2» (binOf wire) (Term.list dacc) =
+          .ok (.tuple #[.atom "ok", Term.list (dacc.reverse ++ es)]) := by
+  induction es generalizing size acc delta with
+  | nil =>
+    have hd0 : delta = 0 := by
+      simp [Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2»] at hwl
+      omega
+    subst hd0
+    refine ⟨[], ?_, ?_⟩
+    · unfold Elixir.Zeroconf.Codec.Txt.«encode_wire_acc/3»
+      have hrev := lists_reverse_eq (pairsTerms acc)
+      have hmap_rev : (pairsTerms acc).reverse = pairsTerms acc.reverse := by
+        simp [pairsTerms, List.map_reverse]
+      simp only [hrev, hmap_rev, Bind.bind, Except.bind, pure, Except.pure]
+      rw [show pairsTerms acc.reverse =
+            acc.reverse.map (fun (len_b, raw) => .cons (.integer len_b.toNat) (binOf raw)) from rfl]
+      rw [iolist_to_binary_pairs acc.reverse]
+      simp [pairsBytes]
+    · intro dacc
+      simpa using decode_wire_nil dacc
+  | cons hd tl ih =>
+    have hhd_valid := hvalid hd (List.mem_cons_self ..)
+    obtain ⟨raw, hlen1, hlen255, henc_hd, hparse_hd⟩ := encode_entry_of_valid hd hhd_valid
+    obtain ⟨n, hraw_eq_n, hstep_wl⟩ := valid_txt_entry_wire_size hd hhd_valid
+    have hraw_len : raw.length = n := hraw_eq_n raw henc_hd
+    have hwl_tl :
+        Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2» (Term.list tl) (.integer (size + 1 + n : Nat)) =
+          .ok (.integer (size + delta : Nat)) := by
+      rw [← hstep_wl (Term.list tl) size]; exact hwl
+    obtain ⟨d_tl, _, hd_tl_all⟩ :=
+      wire_length_acc_eq_add tl (size + 1 + n) (fun e he => hvalid e (List.mem_cons_of_mem hd he))
+    have hd_tl_eq : size + 1 + n + d_tl = size + delta := by
+      have := hd_tl_all (size + 1 + n)
+      rw [hwl_tl] at this
+      have hinj := Term.integer.inj (Except.ok.inj this)
+      omega
     let len_b : UInt8 := UInt8.ofNat raw.length
     have hlen_b : len_b.toNat = raw.length := Nat.mod_eq_of_lt (by omega)
-    have hseg : Term.Bitstring.integerSegment (.integer raw.length) (.integer 8) 1 Bool.false =
-        .ok (.bitstring ⟨#[len_b]⟩ 0 (Term.Bitstring.valid_aligned _)) := by
-      rw [← hlen_b]; exact Term.Bitstring.integerSegment_byte len_b
+    have hwl_tl' := hd_tl_all (size + 1 + raw.length)
+    obtain ⟨tail_wire, henc_tl, hdec_tl⟩ :=
+      ih (size + 1 + raw.length) ((len_b, raw) :: acc) d_tl
+        (fun e he => hvalid e (List.mem_cons_of_mem hd he))
+        hwl_tl'
+        (by omega)
     refine ⟨len_b :: (raw ++ tail_wire), ?_, ?_⟩
-    · unfold Elixir.Zeroconf.Codec.Txt.«encode_wire/1»
+    · conv => lhs; unfold Elixir.Zeroconf.Codec.Txt.«encode_wire_acc/3»
       have hsz := byte_size_binOf raw
-      simp [henc_hd, henc_tl, hsz, hseg, Term.Bitstring.binarySegment_aligned,
-        Except.bind, Term.Bitstring.append_bytes]
-    · intro acc
-      rw [decode_wire_pos len_b (raw ++ tail_wire) (Term.list acc) (by omega)]
+      have hadd : ((size : Int) + 1 + (raw.length : Int)) = ((size + 1 + raw.length : Nat) : Int) := by
+        omega
+      have hgt_false := gt_65535_false (size + 1 + raw.length) (by omega)
+      have hcons_eq :
+          Term.cons (Term.cons (Term.integer raw.length) (binOf raw)) (Term.list (pairsTerms acc)) =
+            Term.list (pairsTerms ((len_b, raw) :: acc)) := by
+        simp [pairsTerms, Term.list, hlen_b]
+      simp only [henc_hd, hsz, Erlang.erlang.«+/2», Bind.bind, Except.bind, hadd]
+      rw [hgt_false]
+      simp only [hcons_eq, henc_tl]
+      rw [pairsBytes_reverse_append acc (len_b, raw), List.append_assoc]
+      rfl
+    · intro dacc
+      rw [decode_wire_pos len_b (raw ++ tail_wire) (Term.list dacc) (by omega)]
       have hsz := byte_size_binOf (raw ++ tail_wire)
       have hlt_false :
           Erlang.erlang.«</2» (.integer (raw ++ tail_wire).length) (.integer len_b.toNat) =
@@ -451,14 +708,79 @@ private theorem encode_wire_decode_wire (es : List Term)
       have hmt_tail := matchTail_aligned ⟨tail_wire.toArray⟩
       simp only [hsz, hlt_false, Bind.bind, Except.bind]
       simp only [Term.false, hlen_b, hmb, Term.Bitstring.extract, hmt_tail, hparse_hd]
-      have hstep := hdec_tl (hd :: acc)
+      have hstep := hdec_tl (hd :: dacc)
       simpa [List.reverse_cons, List.append_assoc] using hstep
+
+private theorem encode_wire_acc_overflow (es : List Term) (size : Nat) (acc : Term) (delta : Nat)
+    (hvalid : ∀ e ∈ es, Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1» e = .ok Term.true)
+    (hwl : Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2» (Term.list es) (.integer size) =
+      .ok (.integer (size + delta : Nat)))
+    (hle_size : size ≤ 65535)
+    (hgt : 65535 < size + delta) :
+    Elixir.Zeroconf.Codec.Txt.«encode_wire_acc/3» (Term.list es) (.integer size) acc =
+      (do
+        let err ← Elixir.Zeroconf.Error.«new/2» (.atom "invalid_txt") (.atom "txt_too_long")
+        pure (.tuple #[.atom "error", err])) := by
+  induction es generalizing size acc delta with
+  | nil =>
+    simp [Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2»] at hwl
+    omega
+  | cons hd tl ih =>
+    have hhd_valid := hvalid hd (List.mem_cons_self ..)
+    obtain ⟨raw, _, _, henc_hd, _⟩ := encode_entry_of_valid hd hhd_valid
+    obtain ⟨n, hraw_eq_n, hstep_wl⟩ := valid_txt_entry_wire_size hd hhd_valid
+    have hraw_len : raw.length = n := hraw_eq_n raw henc_hd
+    unfold Elixir.Zeroconf.Codec.Txt.«encode_wire_acc/3»
+    have hsz := byte_size_binOf raw
+    have hadd : ((size : Int) + 1 + (raw.length : Int)) = ((size + 1 + raw.length : Nat) : Int) := by
+      omega
+    by_cases hnow : 65535 < size + 1 + raw.length
+    · have hgt_true := gt_65535_true (size + 1 + raw.length) hnow
+      simp only [henc_hd, hsz, Erlang.erlang.«+/2», Bind.bind, Except.bind, hadd]
+      rw [hgt_true]
+      rfl
+    · have hgt_false := gt_65535_false (size + 1 + raw.length) (by omega)
+      have hwl_tl :
+          Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2» (Term.list tl) (.integer (size + 1 + n : Nat)) =
+            .ok (.integer (size + delta : Nat)) := by
+        rw [← hstep_wl (Term.list tl) size]; exact hwl
+      obtain ⟨d_tl, _, hd_tl_all⟩ :=
+        wire_length_acc_eq_add tl (size + 1 + n) (fun e he => hvalid e (List.mem_cons_of_mem hd he))
+      have hd_tl_eq : size + 1 + n + d_tl = size + delta := by
+        have := hd_tl_all (size + 1 + n)
+        rw [hwl_tl] at this
+        have hinj := Term.integer.inj (Except.ok.inj this)
+        omega
+      have hwl_tl' := hd_tl_all (size + 1 + raw.length)
+      simp only [henc_hd, hsz, Erlang.erlang.«+/2», Bind.bind, Except.bind, hadd]
+      rw [hgt_false]
+      exact ih (size + 1 + raw.length)
+        (.cons (.cons (.integer raw.length) (binOf raw)) acc) d_tl
+        (fun e he => hvalid e (List.mem_cons_of_mem hd he))
+        hwl_tl'
+        (by omega)
+        (by omega)
 
 theorem txt_encode_decode_roundtrip (entries : Term)
     (requires :
       Elixir.Zeroconf.CodecLawsTest.«txt_encode_decode_roundtrip:requires/1» entries = .ok Term.true) :
     Elixir.Zeroconf.CodecLawsTest.«txt_encode_decode_roundtrip:ensures/1» entries = .ok Term.true := by
-  obtain ⟨es, rfl, hvalid⟩ := valid_txt_list_to_list entries requires
+  unfold Elixir.Zeroconf.CodecLawsTest.«txt_encode_decode_roundtrip:requires/1» at requires
+  have ⟨hvl, hle_term⟩ :
+      Elixir.Zeroconf.CodecLawsTest.«valid_txt_list?/1» entries = .ok Term.true ∧
+        (do
+          let wl ← Elixir.Zeroconf.Codec.Txt.«wire_length/1» entries
+          Erlang.erlang.«=</2» wl (.integer 65535)) = .ok (.atom "true") := by
+    cases h : Elixir.Zeroconf.CodecLawsTest.«valid_txt_list?/1» entries with
+    | error err => simp [h] at requires
+    | ok v =>
+      cases v with
+      | atom s =>
+        by_cases hs : s = "true"
+        · subst hs; simp [h] at requires; exact ⟨rfl, requires⟩
+        · simp [h, hs] at requires
+      | _ => simp [h] at requires
+  obtain ⟨es, rfl, hvalid⟩ := valid_txt_list_to_list entries hvl
   cases es with
   | nil =>
     have hdec0 : Elixir.Zeroconf.Codec.Txt.«decode/1» (binOf [(0 : UInt8)]) =
@@ -469,30 +791,74 @@ theorem txt_encode_decode_roundtrip (entries : Term)
     simp [Elixir.Zeroconf.CodecLawsTest.«txt_encode_decode_roundtrip:ensures/1»,
       Elixir.Zeroconf.Codec.Txt.«encode/1», hdec0]
   | cons hd tl =>
-    obtain ⟨wire, henc, hdec⟩ := encode_wire_decode_wire (hd :: tl) hvalid
+    obtain ⟨delta, hwl0, _⟩ := wire_length_acc_eq_add (hd :: tl) 0 hvalid
+    simp only [Nat.zero_add] at hwl0
+    have hwl_eq : Elixir.Zeroconf.Codec.Txt.«wire_length/1» (Term.list (hd :: tl)) =
+        .ok (.integer delta) := by
+      unfold Elixir.Zeroconf.Codec.Txt.«wire_length/1»
+      exact hwl0
+    have hle : delta ≤ 65535 := by
+      rw [hwl_eq] at hle_term
+      exact le_65535_nat delta hle_term
+    obtain ⟨wire, henc, hdec⟩ :=
+      encode_wire_acc_ok (hd :: tl) 0 [] delta hvalid (by simpa using hwl0) (by omega)
+    simp only [pairsTerms, pairsBytes, List.reverse_nil, List.map_nil, List.flatMap_nil,
+      List.nil_append, Term.list, Int.ofNat_zero] at henc
     have hdec0 := hdec []
     simp only [List.reverse_nil, List.nil_append] at hdec0
-    simp [Elixir.Zeroconf.CodecLawsTest.«txt_encode_decode_roundtrip:ensures/1»,
-      Elixir.Zeroconf.Codec.Txt.«encode/1», Elixir.Zeroconf.Codec.Txt.«decode/1»,
-      henc, hdec0]
+    unfold Elixir.Zeroconf.CodecLawsTest.«txt_encode_decode_roundtrip:ensures/1»
+    unfold Elixir.Zeroconf.Codec.Txt.«encode/1»
+    unfold Elixir.Zeroconf.Codec.Txt.«encode_wire/1»
+    unfold Elixir.Zeroconf.Codec.Txt.«decode/1»
+    dsimp only [Term.list]
+    rw [henc]
+    simp only [Bind.bind, Except.bind]
+    rw [show Term.nil = Term.list [] from rfl, hdec0]
+    simp [Erlang.erlang.«=:=/2», Term.true]
 
-private theorem encode_entries_decode_raw (es : List Term)
-    (hvalid : ∀ e ∈ es, Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1» e = .ok Term.true) :
+private theorem encode_entries_acc_ok (es : List Term) (size : Nat) (acc : List Term) (delta : Nat)
+    (hvalid : ∀ e ∈ es, Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1» e = .ok Term.true)
+    (hwl : Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2» (Term.list es) (.integer size) =
+      .ok (.integer (size + delta : Nat)))
+    (hle : size + delta ≤ 65535) :
     ∃ raws : List Term,
-      Elixir.Zeroconf.Codec.Txt.«encode_entries/1» (Term.list es) = .ok (.tuple #[.atom "ok", Term.list raws]) ∧
-      ∀ acc : List Term,
-        Elixir.Zeroconf.Codec.Txt.«decode_raw_entries/2» (Term.list raws) (Term.list acc) =
-          .ok (.tuple #[.atom "ok", Term.list (acc.reverse ++ es)]) := by
-  induction es with
+      Elixir.Zeroconf.Codec.Txt.«encode_entries_acc/3» (Term.list es) (.integer size) (Term.list acc) =
+        .ok (.tuple #[.atom "ok", Term.list (acc.reverse ++ raws)]) ∧
+      ∀ dacc : List Term,
+        Elixir.Zeroconf.Codec.Txt.«decode_raw_entries/2» (Term.list raws) (Term.list dacc) =
+          .ok (.tuple #[.atom "ok", Term.list (dacc.reverse ++ es)]) := by
+  induction es generalizing size acc delta with
   | nil =>
-    refine ⟨[], by simp [Elixir.Zeroconf.Codec.Txt.«encode_entries/1»], ?_⟩
-    intro acc
-    simp [Elixir.Zeroconf.Codec.Txt.«decode_raw_entries/2», lists_reverse_eq]
+    have hd0 : delta = 0 := by
+      simp [Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2»] at hwl
+      omega
+    subst hd0
+    refine ⟨[], ?_, ?_⟩
+    · simp [Elixir.Zeroconf.Codec.Txt.«encode_entries_acc/3», lists_reverse_eq]
+    · intro dacc
+      simp [Elixir.Zeroconf.Codec.Txt.«decode_raw_entries/2», lists_reverse_eq]
   | cons hd tl ih =>
-    obtain ⟨raw, hlen1, hlen255, henc_hd, hparse_hd⟩ :=
-      encode_entry_of_valid hd (hvalid hd (List.mem_cons_self ..))
+    have hhd_valid := hvalid hd (List.mem_cons_self ..)
+    obtain ⟨raw, hlen1, hlen255, henc_hd, hparse_hd⟩ := encode_entry_of_valid hd hhd_valid
+    obtain ⟨n, hraw_eq_n, hstep_wl⟩ := valid_txt_entry_wire_size hd hhd_valid
+    have hraw_len : raw.length = n := hraw_eq_n raw henc_hd
+    have hwl_tl :
+        Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2» (Term.list tl) (.integer (size + 1 + n : Nat)) =
+          .ok (.integer (size + delta : Nat)) := by
+      rw [← hstep_wl (Term.list tl) size]; exact hwl
+    obtain ⟨d_tl, _, hd_tl_all⟩ :=
+      wire_length_acc_eq_add tl (size + 1 + n) (fun e he => hvalid e (List.mem_cons_of_mem hd he))
+    have hd_tl_eq : size + 1 + n + d_tl = size + delta := by
+      have := hd_tl_all (size + 1 + n)
+      rw [hwl_tl] at this
+      have hinj := Term.integer.inj (Except.ok.inj this)
+      omega
+    have hwl_tl' := hd_tl_all (size + 1 + raw.length)
     obtain ⟨raws_tl, henc_tl, hdec_tl⟩ :=
-      ih (fun e he => hvalid e (List.mem_cons_of_mem hd he))
+      ih (size + 1 + raw.length) (binOf raw :: acc) d_tl
+        (fun e he => hvalid e (List.mem_cons_of_mem hd he))
+        hwl_tl'
+        (by omega)
     have hne : raw ≠ [] := by intro h0; subst h0; simp at hlen1
     have hdec_entry : Elixir.Zeroconf.Codec.Txt.«decode_entry/1» (binOf raw) =
         .ok (.tuple #[.atom "ok", hd]) := by
@@ -503,12 +869,69 @@ private theorem encode_entries_decode_raw (es : List Term)
         have hnot_gt : ¬ (255 : Int) < ↑rest.length + 1 := by simp at hlen255; omega
         simp [Elixir.Zeroconf.Codec.Txt.«decode_entry/1», hsz, hnot_gt, hparse_hd]
     refine ⟨binOf raw :: raws_tl, ?_, ?_⟩
-    · simp [Elixir.Zeroconf.Codec.Txt.«encode_entries/1», henc_hd, henc_tl]
-    · intro acc
+    · conv => lhs; unfold Elixir.Zeroconf.Codec.Txt.«encode_entries_acc/3»
+      have hsz := byte_size_binOf raw
+      have hadd : ((size : Int) + 1 + (raw.length : Int)) = ((size + 1 + raw.length : Nat) : Int) := by
+        omega
+      have hgt_false := gt_65535_false (size + 1 + raw.length) (by omega)
+      simp only [henc_hd, hsz, Erlang.erlang.«+/2», Bind.bind, Except.bind, hadd]
+      rw [hgt_false]
+      simp only [henc_tl]
+      simp [List.reverse_cons, List.append_assoc]
+    · intro dacc
       simp only [Elixir.Zeroconf.Codec.Txt.«decode_raw_entries/2», hdec_entry,
         Bind.bind, Except.bind]
-      have hstep := hdec_tl (hd :: acc)
+      have hstep := hdec_tl (hd :: dacc)
       simpa [List.reverse_cons, List.append_assoc] using hstep
+
+private theorem encode_entries_acc_overflow (es : List Term) (size : Nat) (acc : Term) (delta : Nat)
+    (hvalid : ∀ e ∈ es, Elixir.Zeroconf.CodecLawsTest.«valid_txt_entry?/1» e = .ok Term.true)
+    (hwl : Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2» (Term.list es) (.integer size) =
+      .ok (.integer (size + delta : Nat)))
+    (hle_size : size ≤ 65535)
+    (hgt : 65535 < size + delta) :
+    Elixir.Zeroconf.Codec.Txt.«encode_entries_acc/3» (Term.list es) (.integer size) acc =
+      (do
+        let err ← Elixir.Zeroconf.Error.«new/2» (.atom "invalid_txt") (.atom "txt_too_long")
+        pure (.tuple #[.atom "error", err])) := by
+  induction es generalizing size acc delta with
+  | nil =>
+    simp [Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2»] at hwl
+    omega
+  | cons hd tl ih =>
+    have hhd_valid := hvalid hd (List.mem_cons_self ..)
+    obtain ⟨raw, _, _, henc_hd, _⟩ := encode_entry_of_valid hd hhd_valid
+    obtain ⟨n, hraw_eq_n, hstep_wl⟩ := valid_txt_entry_wire_size hd hhd_valid
+    have hraw_len : raw.length = n := hraw_eq_n raw henc_hd
+    unfold Elixir.Zeroconf.Codec.Txt.«encode_entries_acc/3»
+    have hsz := byte_size_binOf raw
+    have hadd : ((size : Int) + 1 + (raw.length : Int)) = ((size + 1 + raw.length : Nat) : Int) := by
+      omega
+    by_cases hnow : 65535 < size + 1 + raw.length
+    · have hgt_true := gt_65535_true (size + 1 + raw.length) hnow
+      simp only [henc_hd, hsz, Erlang.erlang.«+/2», Bind.bind, Except.bind, hadd]
+      rw [hgt_true]
+      rfl
+    · have hgt_false := gt_65535_false (size + 1 + raw.length) (by omega)
+      have hwl_tl :
+          Elixir.Zeroconf.Codec.Txt.«wire_length_acc/2» (Term.list tl) (.integer (size + 1 + n : Nat)) =
+            .ok (.integer (size + delta : Nat)) := by
+        rw [← hstep_wl (Term.list tl) size]; exact hwl
+      obtain ⟨d_tl, _, hd_tl_all⟩ :=
+        wire_length_acc_eq_add tl (size + 1 + n) (fun e he => hvalid e (List.mem_cons_of_mem hd he))
+      have hd_tl_eq : size + 1 + n + d_tl = size + delta := by
+        have := hd_tl_all (size + 1 + n)
+        rw [hwl_tl] at this
+        have hinj := Term.integer.inj (Except.ok.inj this)
+        omega
+      have hwl_tl' := hd_tl_all (size + 1 + raw.length)
+      simp only [henc_hd, hsz, Erlang.erlang.«+/2», Bind.bind, Except.bind, hadd]
+      rw [hgt_false]
+      exact ih (size + 1 + raw.length) (.cons (binOf raw) acc) d_tl
+        (fun e he => hvalid e (List.mem_cons_of_mem hd he))
+        hwl_tl'
+        (by omega)
+        (by omega)
 
 theorem txt_encode_entries_decode_entries_roundtrip (entries : Term)
     (requires :
@@ -516,14 +939,98 @@ theorem txt_encode_entries_decode_entries_roundtrip (entries : Term)
         .ok Term.true) :
     Elixir.Zeroconf.CodecLawsTest.«txt_encode_entries_decode_entries_roundtrip:ensures/1» entries =
       .ok Term.true := by
-  obtain ⟨es, rfl, hvalid⟩ := valid_txt_list_to_list entries requires
-  obtain ⟨raws, henc, hdec⟩ := encode_entries_decode_raw es hvalid
-  have hdec0 := hdec []
-  simp only [List.reverse_nil, List.nil_append] at hdec0
-  have his_list : Erlang.erlang.«is_list/1» (Term.list raws) = .ok Term.true := by
-    cases raws <;> rfl
-  simp [Elixir.Zeroconf.CodecLawsTest.«txt_encode_entries_decode_entries_roundtrip:ensures/1»,
-    Elixir.Zeroconf.Codec.Txt.«decode_entries/1», henc, his_list, hdec0]
+  unfold Elixir.Zeroconf.CodecLawsTest.«txt_encode_entries_decode_entries_roundtrip:requires/1» at requires
+  have ⟨hvl, hle_term⟩ :
+      Elixir.Zeroconf.CodecLawsTest.«valid_txt_list?/1» entries = .ok Term.true ∧
+        (do
+          let wl ← Elixir.Zeroconf.Codec.Txt.«wire_length/1» entries
+          Erlang.erlang.«=</2» wl (.integer 65535)) = .ok (.atom "true") := by
+    cases h : Elixir.Zeroconf.CodecLawsTest.«valid_txt_list?/1» entries with
+    | error err => simp [h] at requires
+    | ok v =>
+      cases v with
+      | atom s =>
+        by_cases hs : s = "true"
+        · subst hs; simp [h] at requires; exact ⟨rfl, requires⟩
+        · simp [h, hs] at requires
+      | _ => simp [h] at requires
+  obtain ⟨es, rfl, hvalid⟩ := valid_txt_list_to_list entries hvl
+  cases es with
+  | nil =>
+    simp [Elixir.Zeroconf.CodecLawsTest.«txt_encode_entries_decode_entries_roundtrip:ensures/1»,
+      Elixir.Zeroconf.Codec.Txt.«encode_entries/1», Elixir.Zeroconf.Codec.Txt.«decode_entries/1»,
+      Elixir.Zeroconf.Codec.Txt.«decode_raw_entries/2», Erlang.lists.«reverse/1»]
+  | cons hd tl =>
+    obtain ⟨delta, hwl0, _⟩ := wire_length_acc_eq_add (hd :: tl) 0 hvalid
+    simp only [Nat.zero_add] at hwl0
+    have hwl_eq : Elixir.Zeroconf.Codec.Txt.«wire_length/1» (Term.list (hd :: tl)) =
+        .ok (.integer delta) := by
+      unfold Elixir.Zeroconf.Codec.Txt.«wire_length/1»
+      exact hwl0
+    have hle : delta ≤ 65535 := by
+      rw [hwl_eq] at hle_term
+      exact le_65535_nat delta hle_term
+    obtain ⟨raws, henc, hdec⟩ :=
+      encode_entries_acc_ok (hd :: tl) 0 [] delta hvalid (by simpa using hwl0) (by omega)
+    simp only [List.reverse_nil, List.nil_append, Term.list, Int.ofNat_zero] at henc
+    have hdec0 := hdec []
+    simp only [List.reverse_nil, List.nil_append] at hdec0
+    have his_list : Erlang.erlang.«is_list/1» (Term.list raws) = .ok Term.true := by
+      cases raws <;> rfl
+    unfold Elixir.Zeroconf.CodecLawsTest.«txt_encode_entries_decode_entries_roundtrip:ensures/1»
+    unfold Elixir.Zeroconf.Codec.Txt.«encode_entries/1»
+    unfold Elixir.Zeroconf.Codec.Txt.«decode_entries/1»
+    dsimp only [Term.list]
+    rw [henc]
+    simp only [Bind.bind, Except.bind, his_list, hdec0]
+    simp [Erlang.erlang.«=:=/2», Term.true]
+
+theorem txt_rejects_oversized_record (entries : Term)
+    (requires :
+      Elixir.Zeroconf.CodecLawsTest.«txt_rejects_oversized_record:requires/1» entries = .ok Term.true) :
+    Elixir.Zeroconf.CodecLawsTest.«txt_rejects_oversized_record:ensures/1» entries = .ok Term.true := by
+  unfold Elixir.Zeroconf.CodecLawsTest.«txt_rejects_oversized_record:requires/1» at requires
+  have ⟨hvl, hgt_term⟩ :
+      Elixir.Zeroconf.CodecLawsTest.«valid_txt_list?/1» entries = .ok Term.true ∧
+        (do
+          let wl ← Elixir.Zeroconf.Codec.Txt.«wire_length/1» entries
+          Erlang.erlang.«>/2» wl (.integer 65535)) = .ok (.atom "true") := by
+    cases h : Elixir.Zeroconf.CodecLawsTest.«valid_txt_list?/1» entries with
+    | error err => simp [h] at requires
+    | ok v =>
+      cases v with
+      | atom s =>
+        by_cases hs : s = "true"
+        · subst hs; simp [h] at requires; exact ⟨rfl, requires⟩
+        · simp [h, hs] at requires
+      | _ => simp [h] at requires
+  obtain ⟨es, rfl, hvalid⟩ := valid_txt_list_to_list entries hvl
+  cases es with
+  | nil =>
+    simp [Elixir.Zeroconf.Codec.Txt.«wire_length/1», Erlang.erlang.«>/2»] at hgt_term
+    exact absurd hgt_term (by decide)
+  | cons hd tl =>
+    obtain ⟨delta, hwl0, _⟩ := wire_length_acc_eq_add (hd :: tl) 0 hvalid
+    simp only [Nat.zero_add] at hwl0
+    have hwl_eq : Elixir.Zeroconf.Codec.Txt.«wire_length/1» (Term.list (hd :: tl)) =
+        .ok (.integer delta) := by
+      unfold Elixir.Zeroconf.Codec.Txt.«wire_length/1»
+      exact hwl0
+    have hgt : 65535 < delta := by
+      rw [hwl_eq] at hgt_term
+      exact gt_65535_nat delta hgt_term
+    have henc_wire :=
+      encode_wire_acc_overflow (hd :: tl) 0 .nil delta hvalid (by simpa using hwl0) (by omega) (by omega)
+    have henc_entries :=
+      encode_entries_acc_overflow (hd :: tl) 0 .nil delta hvalid (by simpa using hwl0) (by omega) (by omega)
+    unfold Elixir.Zeroconf.CodecLawsTest.«txt_rejects_oversized_record:ensures/1»
+    unfold Elixir.Zeroconf.Codec.Txt.«encode/1»
+    unfold Elixir.Zeroconf.Codec.Txt.«encode_wire/1»
+    unfold Elixir.Zeroconf.Codec.Txt.«encode_entries/1»
+    simp only [Term.list, Int.ofNat_zero] at henc_wire henc_entries
+    dsimp only [Term.list]
+    rw [henc_wire, henc_entries]
+    simp [Elixir.Zeroconf.Error.«new/2», Erlang.erlang.«=:=/2», Term.true]
 
 private theorem find_eq_total (bs : List UInt8) (idx : Nat) :
     Elixir.Zeroconf.Codec.Txt.«find_eq/2» (binOf bs) (.integer idx) = .ok (.atom "not_found") ∨

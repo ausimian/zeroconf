@@ -61,6 +61,54 @@ defmodule Zeroconf.Codec.TxtTest do
                Txt.encode([{"k", too_long_value}])
     end
 
+    test "enforces 65_535-byte aggregate wire length boundary" do
+      max_entry = {"k", :binary.copy(<<?x>>, 253)}
+      exact_limit = List.duplicate(max_entry, 255) ++ [{"k", :binary.copy(<<?x>>, 252)}]
+      over_by_one = List.duplicate(max_entry, 256)
+
+      assert Txt.wire_length([]) == 1
+      assert Txt.wire_length(exact_limit) == 65_535
+      assert Txt.wire_length(over_by_one) == 65_536
+
+      assert {:ok, wire} = Txt.encode(exact_limit)
+      assert byte_size(wire) == 65_535
+      assert {:ok, ^exact_limit} = Txt.decode(wire)
+
+      assert {:error, %Error{reason: :invalid_txt, detail: :txt_too_long}} =
+               Txt.encode(over_by_one)
+
+      assert {:ok, raws} = Txt.encode_entries(exact_limit)
+      assert length(raws) == 256
+      assert {:ok, ^exact_limit} = Txt.decode_entries(raws)
+
+      assert {:error, %Error{reason: :invalid_txt, detail: :txt_too_long}} =
+               Txt.encode_entries(over_by_one)
+
+      # Many short entries hitting the exact 65_535-byte boundary
+      short_exact = List.duplicate({"k", "v"}, 16_383) ++ ["ab"]
+      short_over = List.duplicate({"k", "v"}, 16_384)
+
+      assert Txt.wire_length(short_exact) == 65_535
+      assert Txt.wire_length(short_over) == 65_536
+
+      assert {:ok, short_wire} = Txt.encode(short_exact)
+      assert byte_size(short_wire) == 65_535
+      assert {:ok, ^short_exact} = Txt.decode(short_wire)
+
+      assert {:error, %Error{reason: :invalid_txt, detail: :txt_too_long}} =
+               Txt.encode(short_over)
+
+      assert {:error, %Error{reason: :invalid_txt, detail: :txt_too_long}} =
+               Txt.encode_entries(short_over)
+
+      # Aggregate overflow fails before encountering a later invalid entry
+      assert {:error, %Error{reason: :invalid_txt, detail: :txt_too_long}} =
+               Txt.encode(over_by_one ++ [:invalid])
+
+      assert {:error, %Error{reason: :invalid_txt, detail: :txt_too_long}} =
+               Txt.encode_entries(over_by_one ++ [:invalid])
+    end
+
     test "rejects empty keys, keys containing =, non-printable keys, and invalid inputs" do
       assert {:error, %Error{reason: :invalid_txt, detail: :empty_key}} = Txt.encode([""])
       assert {:error, %Error{reason: :invalid_txt, detail: :empty_key}} = Txt.encode([{"", "v"}])
