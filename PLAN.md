@@ -48,18 +48,18 @@ and [`zeroconf_avahi`](https://github.com/ausimian/zeroconf_avahi)).
 
 ---
 
-## Phase 3 — Layer 2 & Layer 3 (`Backend`, `Server`, Streams & Public API)
+## Phase 3 — Layer 2 & Layer 3 (`Backend`, `Server`, Streams & Public API) (Complete)
 
-1. `Zeroconf.Backend` behaviour (including `@optional_callbacks` for
-   `reconfirm_record/2`).
-2. `Zeroconf.Server` (`GenServer` coordinating process monitors, unified
-   `cancel/2`, message forwarding, and backend dispatch).
-3. `Zeroconf.Stream` (`Stream.resource/3` wrappers with deduplication and
-   timeout bounds for `resolve_host/3`, `resolve_service/3`, and
-   `query_record/4`).
-4. `Zeroconf` public facade + runtime OS backend auto-detection.
-5. ExUnit suite with mock backend + Lynx `server_law` suite
-   (`server_laws_test.exs`, `layer_dependencies_laws_test.exs`).
+- [x] `Zeroconf.Backend` behaviour (including `@optional_callbacks` for
+      `reconfirm_record/2`).
+- [x] `Zeroconf.Server` (`GenServer` coordinating process monitors, unified
+      `cancel/2`, message forwarding, and backend dispatch).
+- [x] `Zeroconf.Stream` (`Stream.resource/3` wrappers with deduplication and
+      timeout bounds for `resolve_host/3`, `resolve_service/3`, and
+      `query_record/4`).
+- [x] `Zeroconf` public facade + runtime OS backend auto-detection.
+- [x] ExUnit suite with mock backend + Lynx `server_law` suite
+      (`server_laws_test.exs`, `layer_dependencies_laws_test.exs`).
 
 ---
 

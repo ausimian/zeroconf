@@ -88,6 +88,7 @@ defmodule Zeroconf.MixProject do
       groups_for_modules: [
         "Public API": [
           Zeroconf,
+          Zeroconf.Stream,
           Zeroconf.Error,
           Zeroconf.Instance,
           Zeroconf.Service,
