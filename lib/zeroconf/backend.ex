@@ -29,6 +29,9 @@ defmodule Zeroconf.Backend do
   @typedoc "Opaque backend-specific resource handle mapped 1-to-1 with a public `reference()`."
   @type handle :: term()
 
+  @typedoc "Opaque token identifying an in-flight asynchronous backend request."
+  @type token :: term()
+
   @typedoc "Error returned by publishing callbacks; `:collision` indicates a name/record conflict."
   @type publish_error :: :collision | Error.t()
 
@@ -48,8 +51,33 @@ defmodule Zeroconf.Backend do
           | :done
           | {:error, Error.t()}
 
-  @typedoc "Handle-tagged event emitted by `c:handle_info/2`."
-  @type backend_event :: {:event, handle(), event()}
+  @typedoc """
+  Completion payload emitted in `{:pending_reply, token, result}` for an
+  asynchronous request previously started with `{:pending, token, state}`.
+
+  The shape matches the originating callback:
+
+    * `c:register_service/2` — `{:ok, handle(), Service.t()}` or `{:error, publish_error()}`
+    * `c:register_alias/4`, `c:register_record/3`, `c:browse_services/3`,
+      `c:browse_service_types/2`, `c:browse_domains/2`, `c:watch_record/4`,
+      `c:watch_host/3` — `{:ok, handle()}` or `{:error, publish_error() | Error.t()}`
+    * `c:resolve_service_meta/3` — `{:ok, Service.t()}` or `{:error, Error.t()}`
+    * `c:resolve_address/3` — `{:ok, String.t()}` or `{:error, Error.t()}`
+    * `c:update_service_txt/3`, `c:update_record/4`, `c:reconfirm_record/2` —
+      `:ok` or `{:error, Error.t()}`
+  """
+  @type pending_result ::
+          {:ok, handle(), Service.t()}
+          | {:ok, handle()}
+          | {:ok, Service.t()}
+          | {:ok, String.t()}
+          | :ok
+          | {:error, publish_error() | Error.t()}
+
+  @typedoc "Event emitted by `c:handle_info/2` for active handles or pending requests."
+  @type backend_event ::
+          {:event, handle(), event()}
+          | {:pending_reply, token(), pending_result()}
 
   @doc """
   Initialises backend state with `opts` passed via `:backend_opts`.
@@ -61,43 +89,54 @@ defmodule Zeroconf.Backend do
 
   `opts` is normalised by `Zeroconf.Server` and includes `:name`, `:type`,
   `:port`, `:txt`, `:subtypes`, `:domain`, `:host`, `:interface_index`, and
-  `:auto_rename`.
+  `:auto_rename`. May return `{:pending, token, state}` and complete
+  asynchronously via `{:pending_reply, token, result}` from `c:handle_info/2`.
   """
   @callback register_service(opts :: keyword(), state()) ::
-              {:ok, handle(), Service.t(), state()} | {:error, publish_error(), state()}
+              {:ok, handle(), Service.t(), state()}
+              | {:pending, token(), state()}
+              | {:error, publish_error(), state()}
 
   @doc """
   Updates the TXT record of a previously registered service handle in place.
   """
   @callback update_service_txt(handle(), txt :: Service.txt(), state()) ::
-              {:ok, state()} | {:error, Error.t(), state()}
+              {:ok, state()} | {:pending, token(), state()} | {:error, Error.t(), state()}
 
   @doc """
   Publishes an additional `.local` `A` or `AAAA` host alias for an explicit IP.
 
   `opts` is normalised by `Zeroconf.Server` and includes `:interface_index`,
-  `:ttl`, and `:shared`.
+  `:ttl`, and `:shared`. May return `{:pending, token, state}` and complete
+  asynchronously via `{:pending_reply, token, result}` from `c:handle_info/2`.
   """
   @callback register_alias(
               hostname :: String.t(),
               ip :: :inet.ip_address(),
               opts :: keyword(),
               state()
-            ) :: {:ok, handle(), state()} | {:error, publish_error(), state()}
+            ) ::
+              {:ok, handle(), state()}
+              | {:pending, token(), state()}
+              | {:error, publish_error(), state()}
 
   @doc """
   Publishes an arbitrary DNS resource record.
 
-  `opts` is normalised by `Zeroconf.Server` and includes `:shared`.
+  `opts` is normalised by `Zeroconf.Server` and includes `:shared`. May return
+  `{:pending, token, state}` and complete asynchronously via
+  `{:pending_reply, token, result}` from `c:handle_info/2`.
   """
   @callback register_record(record :: Record.t(), opts :: keyword(), state()) ::
-              {:ok, handle(), state()} | {:error, publish_error(), state()}
+              {:ok, handle(), state()}
+              | {:pending, token(), state()}
+              | {:error, publish_error(), state()}
 
   @doc """
   Updates the `rdata` and `:ttl` of a previously registered record handle.
   """
   @callback update_record(handle(), rdata :: binary(), opts :: keyword(), state()) ::
-              {:ok, state()} | {:error, Error.t(), state()}
+              {:ok, state()} | {:pending, token(), state()} | {:error, Error.t(), state()}
 
   @doc """
   Starts browsing DNS-SD services of `type` (for example `"_http._tcp"`).
@@ -106,7 +145,9 @@ defmodule Zeroconf.Backend do
   `:interface_index`.
   """
   @callback browse_services(type :: String.t(), opts :: keyword(), state()) ::
-              {:ok, handle(), state()} | {:error, Error.t(), state()}
+              {:ok, handle(), state()}
+              | {:pending, token(), state()}
+              | {:error, Error.t(), state()}
 
   @doc """
   Starts browsing available DNS-SD service types.
@@ -115,7 +156,9 @@ defmodule Zeroconf.Backend do
   `:interface_index`.
   """
   @callback browse_service_types(opts :: keyword(), state()) ::
-              {:ok, handle(), state()} | {:error, Error.t(), state()}
+              {:ok, handle(), state()}
+              | {:pending, token(), state()}
+              | {:error, Error.t(), state()}
 
   @doc """
   Starts browsing advertised domains (`type: :browse | :register`).
@@ -124,7 +167,9 @@ defmodule Zeroconf.Backend do
   `:interface_index`.
   """
   @callback browse_domains(opts :: keyword(), state()) ::
-              {:ok, handle(), state()} | {:error, Error.t(), state()}
+              {:ok, handle(), state()}
+              | {:pending, token(), state()}
+              | {:error, Error.t(), state()}
 
   @doc """
   Starts a continuous watch for DNS records matching `name` and `rr_type`.
@@ -137,17 +182,24 @@ defmodule Zeroconf.Backend do
               rr_type :: Record.rr_type(),
               opts :: keyword(),
               state()
-            ) :: {:ok, handle(), state()} | {:error, Error.t(), state()}
+            ) ::
+              {:ok, handle(), state()}
+              | {:pending, token(), state()}
+              | {:error, Error.t(), state()}
 
   @doc """
   Resolves SRV + TXT metadata for a discovered `%Zeroconf.Instance{}`.
 
   `opts` is normalised by `Zeroconf.Server` and includes `:timeout` and
   `:family`. `Zeroconf.Stream.resolve_service/3` attaches the lazy `addresses`
-  stream on top of the returned `%Zeroconf.Service{}`.
+  stream on top of the returned `%Zeroconf.Service{}`. May return
+  `{:pending, token, state}` and complete asynchronously via
+  `{:pending_reply, token, result}` from `c:handle_info/2`.
   """
   @callback resolve_service_meta(instance :: Instance.t(), opts :: keyword(), state()) ::
-              {:ok, Service.t(), state()} | {:error, Error.t(), state()}
+              {:ok, Service.t(), state()}
+              | {:pending, token(), state()}
+              | {:error, Error.t(), state()}
 
   @doc """
   Starts watching resolved `:inet.ip_address()` tuples for `hostname`.
@@ -157,16 +209,21 @@ defmodule Zeroconf.Backend do
   `{:error, %Zeroconf.Error{}}`) via `c:handle_info/2`.
   """
   @callback watch_host(hostname :: String.t(), opts :: keyword(), state()) ::
-              {:ok, handle(), state()} | {:error, Error.t(), state()}
+              {:ok, handle(), state()}
+              | {:pending, token(), state()}
+              | {:error, Error.t(), state()}
 
   @doc """
   Performs a reverse lookup (`ip` → hostname).
 
   `opts` is normalised by `Zeroconf.Server` and includes `:timeout` and
-  `:interface_index`.
+  `:interface_index`. May return `{:pending, token, state}` and complete
+  asynchronously via `{:pending_reply, token, result}` from `c:handle_info/2`.
   """
   @callback resolve_address(ip :: :inet.ip_address(), opts :: keyword(), state()) ::
-              {:ok, String.t(), state()} | {:error, Error.t(), state()}
+              {:ok, String.t(), state()}
+              | {:pending, token(), state()}
+              | {:error, Error.t(), state()}
 
   @doc """
   Cancels a previously created backend handle.
@@ -176,10 +233,22 @@ defmodule Zeroconf.Backend do
   @callback cancel(handle(), state()) :: {:ok, state()}
 
   @doc """
-  Handles an asynchronous message delivered to `Zeroconf.Server`, returning a
-  list of `{:event, handle, event}` tuples to route to active handle owners.
+  Optional callback cancelling an in-flight asynchronous request previously
+  started with `{:pending, token, state}`.
 
-  Returning `{:stop, reason, events, state}` flushes `events` to active owners
+  Invoked by `Zeroconf.Server` when the caller exits or the request deadline
+  expires before a `{:pending_reply, token, result}` arrives. Implementations
+  must treat unknown or already-completed tokens as idempotent no-ops.
+  """
+  @callback cancel_pending(token(), state()) :: {:ok, state()}
+
+  @doc """
+  Handles an asynchronous message delivered to `Zeroconf.Server`, returning a
+  list of `{:event, handle, event}` and/or `{:pending_reply, token, result}`
+  tuples.
+
+  Returning `{:stop, reason, events, state}` flushes `events`, fails any
+  remaining pending callers with `{:error, %Zeroconf.Error{reason: :disconnected}}`,
   and then stops `Zeroconf.Server` with `reason` (running `c:terminate/2` and
   allowing supervisor restart on fatal daemon disconnects).
   """
@@ -197,7 +266,7 @@ defmodule Zeroconf.Backend do
   cached DNS record (supported on macOS `mDNSResponder`; omitted on Avahi).
   """
   @callback reconfirm_record(record :: Record.t(), state()) ::
-              {:ok, state()} | {:error, Error.t(), state()}
+              {:ok, state()} | {:pending, token(), state()} | {:error, Error.t(), state()}
 
-  @optional_callbacks reconfirm_record: 2
+  @optional_callbacks reconfirm_record: 2, cancel_pending: 2
 end

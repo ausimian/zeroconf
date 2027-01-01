@@ -53,6 +53,9 @@ theorem handle_call_cancel_unknown_no_mutation
         (.tuple #[.atom "cancel", ref]) caller
         (.map [
           (.atom "__struct__", .atom "Elixir.Zeroconf.Server"),
+          (.atom "pending", .map []),
+          (.atom "pending_monitors", .map []),
+          (.atom "pending_order", .nil),
           (.atom "backend", backend),
           (.atom "backend_state", backend_state),
           (.atom "registry",
@@ -68,6 +71,9 @@ theorem handle_call_cancel_unknown_no_mutation
         (.tuple #[.atom "reply", .tuple #[.atom "error", .atom "not_found"],
           .map [
             (.atom "__struct__", .atom "Elixir.Zeroconf.Server"),
+            (.atom "pending", .map []),
+            (.atom "pending_monitors", .map []),
+            (.atom "pending_order", .nil),
             (.atom "backend", backend),
             (.atom "backend_state", backend_state),
             (.atom "registry",
@@ -108,6 +114,9 @@ theorem handle_call_cancel_unknown_no_mutation
       Term.getMapKeys [.atom "__struct__", .atom "registry"]
         (.map [
           (.atom "__struct__", .atom "Elixir.Zeroconf.Server"),
+          (.atom "pending", .map []),
+          (.atom "pending_monitors", .map []),
+          (.atom "pending_order", .nil),
           (.atom "backend", backend),
           (.atom "backend_state", backend_state),
           (.atom "registry",

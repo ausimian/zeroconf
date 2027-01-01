@@ -11,9 +11,12 @@ defmodule Zeroconf.Test.MockBackend do
         state = %{
           notify: Keyword.get(opts, :notify),
           next_id: 1,
+          next_token: 1,
           active: MapSet.new(),
           cancelled: [],
           cancel_counts: %{},
+          pending_cancelled: [],
+          pending_cancel_counts: %{},
           records: %{},
           services: %{},
           opts: opts
@@ -30,6 +33,15 @@ defmodule Zeroconf.Test.MockBackend do
   @impl Zeroconf.Backend
   def register_service(opts, state) do
     notify(state, {:register_service, opts})
+
+    if pending_op?(state, :register_service) do
+      start_pending(state, :register_service, opts)
+    else
+      sync_register_service(opts, state)
+    end
+  end
+
+  defp sync_register_service(opts, state) do
     name = Keyword.fetch!(opts, :name)
     auto_rename = Keyword.get(opts, :auto_rename, false)
     collide_names = Keyword.get(state.opts, :collide_names, [])
@@ -55,36 +67,50 @@ defmodule Zeroconf.Test.MockBackend do
   def update_service_txt(handle, txt, state) do
     notify(state, {:update_service_txt, handle, txt})
 
-    case Keyword.get(state.opts, :update_error) do
-      nil -> {:ok, state}
-      err -> {:error, err, state}
+    if pending_op?(state, :update_service_txt) do
+      start_pending(state, :update_service_txt, {handle, txt})
+    else
+      case Keyword.get(state.opts, :update_error) do
+        nil -> {:ok, state}
+        err -> {:error, err, state}
+      end
     end
   end
 
   @impl Zeroconf.Backend
   def register_alias(hostname, ip, opts, state) do
     notify(state, {:register_alias, hostname, ip, opts})
-    collide_hosts = Keyword.get(state.opts, :collide_hosts, [])
 
-    if hostname in collide_hosts and not Keyword.get(opts, :shared, false) do
-      {:error, :collision, state}
+    if pending_op?(state, :register_alias) do
+      start_pending(state, :register_alias, {hostname, ip, opts})
     else
-      {id, next_state} = alloc_handle(state)
-      {:ok, id, next_state}
+      collide_hosts = Keyword.get(state.opts, :collide_hosts, [])
+
+      if hostname in collide_hosts and not Keyword.get(opts, :shared, false) do
+        {:error, :collision, state}
+      else
+        {id, next_state} = alloc_handle(state)
+        {:ok, id, next_state}
+      end
     end
   end
 
   @impl Zeroconf.Backend
   def register_record(%Record{} = record, opts, state) do
     notify(state, {:register_record, record, opts})
-    collide_records = Keyword.get(state.opts, :collide_records, [])
 
-    if record.name in collide_records and not Keyword.get(opts, :shared, false) do
-      {:error, :collision, state}
+    if pending_op?(state, :register_record) do
+      start_pending(state, :register_record, {record, opts})
     else
-      {id, next_state} = alloc_handle(state)
-      next_state = put_in(next_state.records[id], record)
-      {:ok, id, next_state}
+      collide_records = Keyword.get(state.opts, :collide_records, [])
+
+      if record.name in collide_records and not Keyword.get(opts, :shared, false) do
+        {:error, :collision, state}
+      else
+        {id, next_state} = alloc_handle(state)
+        next_state = put_in(next_state.records[id], record)
+        {:ok, id, next_state}
+      end
     end
   end
 
@@ -92,18 +118,27 @@ defmodule Zeroconf.Test.MockBackend do
   def update_record(handle, rdata, opts, state) do
     notify(state, {:update_record, handle, rdata, opts})
 
-    case Keyword.get(state.opts, :update_error) do
-      nil -> {:ok, state}
-      err -> {:error, err, state}
+    if pending_op?(state, :update_record) do
+      start_pending(state, :update_record, {handle, rdata, opts})
+    else
+      case Keyword.get(state.opts, :update_error) do
+        nil -> {:ok, state}
+        err -> {:error, err, state}
+      end
     end
   end
 
   @impl Zeroconf.Backend
   def browse_services(type, opts, state) do
     notify(state, {:browse_services, type, opts})
-    {id, next_state} = alloc_handle(state)
-    notify(next_state, {:handle_allocated, :browse_services, id})
-    {:ok, id, next_state}
+
+    if pending_op?(state, :browse_services) do
+      start_pending(state, :browse_services, {type, opts})
+    else
+      {id, next_state} = alloc_handle(state)
+      notify(next_state, {:handle_allocated, :browse_services, id})
+      {:ok, id, next_state}
+    end
   end
 
   @impl Zeroconf.Backend
@@ -142,6 +177,14 @@ defmodule Zeroconf.Test.MockBackend do
   def resolve_service_meta(%Instance{} = instance, opts, state) do
     notify(state, {:resolve_service_meta, instance, opts})
 
+    if pending_op?(state, :resolve_service_meta) do
+      start_pending(state, :resolve_service_meta, {instance, opts})
+    else
+      sync_resolve_service_meta(instance, state)
+    end
+  end
+
+  defp sync_resolve_service_meta(instance, state) do
     case Keyword.get(state.opts, :resolve_service_result) do
       {:error, %Error{} = err} ->
         {:error, err, state}
@@ -184,10 +227,14 @@ defmodule Zeroconf.Test.MockBackend do
   def resolve_address(ip, opts, state) do
     notify(state, {:resolve_address, ip, opts})
 
-    case Keyword.get(state.opts, :resolve_address_result) do
-      {:error, %Error{} = err} -> {:error, err, state}
-      {:ok, host} -> {:ok, host, state}
-      nil -> {:ok, "host.local", state}
+    if pending_op?(state, :resolve_address) do
+      start_pending(state, :resolve_address, {ip, opts})
+    else
+      case Keyword.get(state.opts, :resolve_address_result) do
+        {:error, %Error{} = err} -> {:error, err, state}
+        {:ok, host} -> {:ok, host, state}
+        nil -> {:ok, "host.local", state}
+      end
     end
   end
 
@@ -207,8 +254,26 @@ defmodule Zeroconf.Test.MockBackend do
   end
 
   @impl Zeroconf.Backend
+  def cancel_pending(token, state) do
+    count = Map.get(state.pending_cancel_counts, token, 0) + 1
+
+    next_state = %{
+      state
+      | pending_cancelled: [token | state.pending_cancelled],
+        pending_cancel_counts: Map.put(state.pending_cancel_counts, token, count)
+    }
+
+    notify(next_state, {:backend_cancel_pending, token, count})
+    {:ok, next_state}
+  end
+
+  @impl Zeroconf.Backend
   def handle_info({:mock_event, handle, payload}, state) do
     {:ok, [{:event, handle, payload}], state}
+  end
+
+  def handle_info({:mock_pending_reply, token, result}, state) do
+    {:ok, [{:pending_reply, token, result}], state}
   end
 
   def handle_info({:mock_events, events}, state) when is_list(events) do
@@ -239,10 +304,25 @@ defmodule Zeroconf.Test.MockBackend do
   def reconfirm_record(%Record{} = record, state) do
     notify(state, {:reconfirm_record, record})
 
-    case Keyword.get(state.opts, :reconfirm_error) do
-      nil -> {:ok, state}
-      err -> {:error, err, state}
+    if pending_op?(state, :reconfirm_record) do
+      start_pending(state, :reconfirm_record, record)
+    else
+      case Keyword.get(state.opts, :reconfirm_error) do
+        nil -> {:ok, state}
+        err -> {:error, err, state}
+      end
     end
+  end
+
+  defp pending_op?(state, op) do
+    op in Keyword.get(state.opts, :pending_ops, [])
+  end
+
+  defp start_pending(state, op, info) do
+    token = {:pending_token, state.next_token}
+    next_state = %{state | next_token: state.next_token + 1}
+    notify(next_state, {:pending_started, op, token, info})
+    {:pending, token, next_state}
   end
 
   defp alloc_handle(state) do

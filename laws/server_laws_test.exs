@@ -603,6 +603,8 @@ defmodule Zeroconf.ServerLawsTest do
       not history.bad_reply? and
       map_size(reg.refs) == map_size(reg.backend_refs) and
       map_size(reg.owners) == map_size(reg.monitors) and
+      map_size(state.pending) == map_size(state.pending_monitors) and
+      map_size(state.pending) == list_length(state.pending_order, 0) and
       map_size(reg.refs) == list_length(bs.active, 0) and
       bs.cancel_count <= history.registered
   end
@@ -618,6 +620,9 @@ defmodule Zeroconf.ServerLawsTest do
           map_size(reg.backend_refs) == 0 and
           map_size(reg.owners) == 0 and
           map_size(reg.monitors) == 0 and
+          map_size(state.pending) == 0 and
+          map_size(state.pending_monitors) == 0 and
+          state.pending_order == [] and
           bs.active == [] and
           not bs.double_cancel? and
           not history.bad_reply? and
