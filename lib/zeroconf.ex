@@ -4,6 +4,17 @@ defmodule Zeroconf do
   pure RFC 6763 TXT and DNS label codecs, `Zeroconf.Backend` behaviour, and
   process-linked ownership supervision.
 
+  ## Supported API vs extension surface
+
+  - **Supported public API**: `Zeroconf` (all documented functions and event
+    types), `Zeroconf.Error`, `Zeroconf.Instance`, `Zeroconf.Service`, and
+    `Zeroconf.Record`.
+  - **Backend extension API**: `Zeroconf.Backend` (behaviour implemented by
+    platform backends such as `zeroconf_avahi` and `zeroconf_bonjour`).
+  - **Internal / supporting layers**: `Zeroconf.Server`, `Zeroconf.Stream`,
+    `Zeroconf.Options`, `Zeroconf.Codec.*`, and `Zeroconf.Machine.*`. Callers
+    should go through `Zeroconf` rather than depending on internal modules.
+
   ## Supervision
 
   Consumers supervise `Zeroconf` explicitly in their own supervision tree and
@@ -17,6 +28,111 @@ defmodule Zeroconf do
   When `:backend` is omitted, `Zeroconf` auto-detects the platform backend at
   runtime via `Code.ensure_loaded?/1` (`Zeroconf.Avahi` on Linux,
   `Zeroconf.Bonjour` on macOS).
+
+  ## Options and ownership rules
+
+  Every public function accepts a proper keyword list and rejects unknown keys
+  (including internal keys such as `:deadline`) and duplicate keys with
+  `%Zeroconf.Error{reason: :invalid_option}`.
+
+  - **Publishing** (`register_service/2`, `register_alias/4`,
+    `register_record/3`) accepts `:owner` (default `self()`). The server
+    monitors `:owner`, delivers asynchronous `{ref, event}` notifications
+    (`t:registration_event/0`) to it, and withdraws the registration when
+    `:owner` exits.
+  - **Continuous discovery** (`browse_services/3`, `browse_service_types/2`,
+    `browse_domains/2`, `watch_record/4`) accepts `:into` (a `pid()`), **not**
+    `:owner`. Passing `:into` opts into immediate `{ref, event}` messages owned
+    by that `pid`; omitting `:into` returns a lazy stream owned by the
+    enumerating process.
+  - **Backends** receive platform-specific options only through
+    `:backend_opts` on `start_link/1`.
+
+  ## Delivery modes and lifecycle contracts
+
+  | Function family | Default delivery | Opt-in / finite bound | Timeout expiry | Operational error / disconnect |
+  | --- | --- | --- | --- | --- |
+  | `browse_services/3`, `browse_service_types/2`, `browse_domains/2`, `watch_record/4` | Lazy `Enumerable.t()` of event payloads | `into: pid` for `{:ok, ref}` + `{ref, event}` messages | Default `:infinity`. Finite `:timeout` ends stream normally (no sentinel) or retires `ref` and sends one `{ref, :timeout}` in `into: pid` mode. | Stream raises `%Zeroconf.Error{}`; `into: pid` returns `{:error, err}` on startup/exit and delivers `{ref, {:error, err}}` on runtime errors. |
+  | `resolve_service/3` | `{:ok, %Zeroconf.Service{}}` with lazy `addresses` stream | `:timeout` (default `5_000` ms), `:scoped` (default `false`) | Metadata lookup returns `{:error, %Zeroconf.Error{reason: :timeout}}`; `service.addresses` halts empty/partial without raising. | Metadata lookup returns `{:error, err}` (or exits if `server` is down); `service.addresses` halts without raising. |
+  | `resolve_host/3`, `query_record/4` | Lazy deduplicated `Enumerable.t()` | `:timeout` (default `5_000` ms), `:scoped` on `resolve_host/3` | Halts with empty or partial results without raising (`timeout: 0` yields `[]`). | Eager validation raises `:invalid_option`; runtime/startup errors (other than `:invalid_option`) and server exit halt without raising. |
+  | `resolve_address/3` | `{:ok, hostname}` | `:timeout` (default `5_000` ms) | Returns `{:error, %Zeroconf.Error{reason: :timeout}}`. | Returns `{:error, err}` (or exits if `server` is down). |
+  | `register_service/2`, `register_alias/4`, `register_record/3` | `{:ok, ref, %Zeroconf.Service{}}` or `{:ok, ref}` | `owner: pid` (default `self()`) | Call/pending budget defaults to `5_000` ms (`{:error, %Zeroconf.Error{reason: :timeout}}`). | Initial conflict returns `{:error, :collision}`; late events arrive as `{ref, event}`. |
+
+  Internal daemon batch markers (`:all_for_now` and `:done`) are used only by
+  finite host and record queries (`resolve_host/3`, `query_record/4`). They are
+  excluded from public continuous discovery in both lazy stream mode and
+  `into: pid` mode and never end a discovery watch; use an explicit finite
+  `:timeout` instead.
+
+  ## When a `ref` ceases to be valid
+
+  An opaque `ref` returned by publishing or `into: pid` discovery is retired
+  (removing ownership tracking and causing subsequent `cancel/2`,
+  `update_service_txt/3`, and `update_record/4` calls to return
+  `{:error, :not_found}`) when any of the following occurs:
+
+  1. Explicit `Zeroconf.cancel(server, ref)` succeeds (`:ok`).
+  2. Its owning process (`:owner` or `:into` `pid`) exits.
+  3. A finite `:timeout` expires on an `into: pid` discovery subscription
+     (after which exactly one `{ref, :timeout}` is delivered).
+  4. The backend emits a terminal event (for example a late post-establishment
+     name collision on a service registered with `auto_rename: false`, where
+     `{ref, {:error, %Zeroconf.Error{reason: :collision}}}` is delivered once,
+     or a fatal browse/watch error).
+
+  Non-terminal events — including `{ref, {:service_renamed, %Zeroconf.Service{}}}`
+  for `auto_rename: true` services and recoverable asynchronous update errors
+  such as `{ref, {:error, %Zeroconf.Error{}}}` — keep `ref` active and usable.
+
+  ## Failure, timeout, and error-aware consumption
+
+  Because `resolve_host/3` and `query_record/4` halt silently on timeout,
+  backend error, or server disconnect, callers that need to distinguish "no
+  records matched before timeout" from an operational failure should use a
+  continuous discovery API:
+
+      # Lazy stream: catch operational failures and server disconnects
+      try do
+        Zeroconf.watch_record(MyApp.Zeroconf, "printer.local", :txt, timeout: 3_000)
+        |> Enum.to_list()
+      rescue
+        e in Zeroconf.Error -> {:error, e}
+      end
+
+      # Message mode: handle {ref, :timeout} and {ref, {:error, err}} explicitly
+      {:ok, ref} =
+        Zeroconf.watch_record(MyApp.Zeroconf, "printer.local", :txt,
+          into: self(),
+          timeout: 3_000
+        )
+
+      receive do
+        {^ref, {:record_added, record}} -> {:ok, record}
+        {^ref, :timeout} -> :empty
+        {^ref, {:error, %Zeroconf.Error{} = err}} -> {:error, err}
+      end
+
+  In `into: pid` mode, startup server exits are caught and returned as
+  `{:error, %Zeroconf.Error{reason: :disconnected, detail: reason}}`. Once
+  `{:ok, ref}` is returned, monitor the `Zeroconf` server process if your
+  application also needs notification when the server itself crashes.
+
+  ## Migrating from earlier pre-release drafts
+
+  - **Message envelope**: `{:zeroconf, ref, event}` → `{ref, event}` (matches
+    standard Elixir/OTP `{ref, payload}` conventions).
+  - **Discovery default**: immediate `{:ok, ref}` browsing → lazy
+    `Enumerable.t()` stream of event payloads by default; add `into: self()`
+    to opt back into immediate `{ref, event}` messages.
+  - **Batch markers**: `:all_for_now` / `:done` are no longer emitted by
+    continuous discovery; bound discovery with `timeout: ms` (returns normally
+    on stream expiry, delivers one `{ref, :timeout}` in `into: pid` mode).
+  - **Subtype browsing**: replace platform-specific Avahi
+    `"_admin._sub._http._tcp"` or Bonjour `"_http._tcp,_admin"` strings with
+    the base service type plus `subtype: "_admin"`.
+  - **Link-local IPv6**: pass `scoped: true` to `resolve_service/3` or
+    `resolve_host/3` when you need `{ip, interface_index}` tuples instead of
+    bare `:inet.ip_address()` tuples.
   """
 
   use Zeroconf.Boundary,
@@ -50,6 +166,41 @@ defmodule Zeroconf do
   @type address :: Service.address()
 
   @typedoc """
+  Service discovery event payloads yielded by `browse_services/3`.
+
+  Emitted `%Zeroconf.Instance{}` structs always carry the base service `type`
+  (never a subtype-qualified daemon wire string).
+  """
+  @type browse_service_event ::
+          {:service_added, Instance.t()}
+          | {:service_removed, Instance.t()}
+
+  @typedoc """
+  Service-type discovery event payloads yielded by `browse_service_types/2`.
+
+  Tuple elements are `{tag, type, domain, interface_index}`.
+  """
+  @type browse_service_type_event ::
+          {:service_type_added, String.t(), String.t(), non_neg_integer()}
+          | {:service_type_removed, String.t(), String.t(), non_neg_integer()}
+
+  @typedoc """
+  Domain discovery event payloads yielded by `browse_domains/2`.
+
+  Tuple elements are `{tag, domain, interface_index}`.
+  """
+  @type browse_domain_event ::
+          {:domain_added, String.t(), non_neg_integer()}
+          | {:domain_removed, String.t(), non_neg_integer()}
+
+  @typedoc """
+  Record watch event payloads yielded by `watch_record/4`.
+  """
+  @type watch_record_event ::
+          {:record_added, Record.t()}
+          | {:record_removed, Record.t()}
+
+  @typedoc """
   Public registration event payloads delivered as `{ref, event}` messages to
   the monitored `:owner` process of an established registration handle returned
   by `register_service/2`, `register_alias/4`, or `register_record/3`.
@@ -60,10 +211,12 @@ defmodule Zeroconf do
       original `ref` stays active and usable for `update_service_txt/3`,
       further late renames, and `cancel/2`.
     * `{:error, %Zeroconf.Error{}}` — emitted on asynchronous registration
-      errors. A late post-establishment conflict with `auto_rename: false`
-      delivers `{ref, {:error, %Zeroconf.Error{reason: :collision}}}` once and
-      retires the handle (subsequent `update_service_txt/3` and `cancel/2`
-      return `{:error, :not_found}`).
+      errors. A late post-establishment conflict on a service registered with
+      `auto_rename: false` delivers
+      `{ref, {:error, %Zeroconf.Error{reason: :collision}}}` once and retires
+      the handle (subsequent `update_service_txt/3` and `cancel/2` return
+      `{:error, :not_found}`). Recoverable asynchronous errors (such as a
+      rejected record update) leave the handle active.
   """
   @type registration_event ::
           {:service_renamed, Service.t()}
@@ -73,24 +226,29 @@ defmodule Zeroconf do
   Public continuous discovery event payloads delivered by `browse_services/3`,
   `browse_service_types/2`, `browse_domains/2`, and `watch_record/4`.
 
-  In lazy stream mode, events are yielded directly without `:timeout` (finite
-  expiry terminates the stream normally) and `{:error, %Zeroconf.Error{}}`
-  raises. In `into: pid` message mode, events are delivered to `pid` as
-  `{ref, event}`, including `{ref, :timeout}` when a finite `:timeout` expires
-  and `{ref, {:error, %Zeroconf.Error{}}}` on runtime errors. Internal daemon
+  In lazy stream mode, `t:browse_service_event/0`,
+  `t:browse_service_type_event/0`, `t:browse_domain_event/0`, or
+  `t:watch_record_event/0` payloads are yielded directly without `:timeout`
+  (finite expiry terminates the stream normally) and
+  `{:error, %Zeroconf.Error{}}` raises `%Zeroconf.Error{}`. In `into: pid`
+  message mode, events are delivered to `pid` as `{ref, event}`, including
+  `{ref, :timeout}` once when a finite `:timeout` expires and
+  `{ref, {:error, %Zeroconf.Error{}}}` on runtime errors. Internal daemon
   batch markers (`:all_for_now` and `:done`) are never delivered to callers.
   """
   @type discovery_event ::
-          {:service_added, Instance.t()}
-          | {:service_removed, Instance.t()}
-          | {:service_type_added, String.t(), String.t(), non_neg_integer()}
-          | {:service_type_removed, String.t(), String.t(), non_neg_integer()}
-          | {:domain_added, String.t(), non_neg_integer()}
-          | {:domain_removed, String.t(), non_neg_integer()}
-          | {:record_added, Record.t()}
-          | {:record_removed, Record.t()}
+          browse_service_event()
+          | browse_service_type_event()
+          | browse_domain_event()
+          | watch_record_event()
           | :timeout
           | {:error, Error.t()}
+
+  @typedoc """
+  Union of all public `{ref, event}` payload types across discovery and
+  publishing handles.
+  """
+  @type event :: discovery_event() | registration_event()
 
   # ---------------------------------------------------------------------------
   # Lifecycle
@@ -141,9 +299,12 @@ defmodule Zeroconf do
   @doc """
   Cancels any registration, browser, or watcher handle created on `server`.
 
-  Returns `:ok` on the first cancellation and `{:error, :not_found}` if `ref`
-  is unknown, has already been cancelled, or was retired after a terminal
-  backend event.
+  Idempotent: returns `:ok` on the first cancellation and
+  `{:error, :not_found}` if `ref` is unknown or has already ceased to be valid
+  because it was cancelled previously, its owning process exited, a finite
+  `:timeout` expired on an `into: pid` discovery subscription, or the backend
+  emitted a terminal event (for example a late `:collision` with
+  `auto_rename: false` or a fatal browse/watch error).
   """
   @spec cancel(server(), ref()) :: :ok | {:error, :not_found}
   def cancel(server, ref) do
@@ -157,21 +318,33 @@ defmodule Zeroconf do
   @doc """
   Registers a DNS-SD service (PTR + SRV + TXT + optional subtypes).
 
+  Returns `{:ok, ref, %Zeroconf.Service{}}` once the backend accepts the
+  registration; the returned struct carries the effective registered `:name`
+  (which may differ from the requested `:name` when `auto_rename: true`). The
+  server monitors `:owner` and automatically withdraws the registration when
+  `:owner` exits. The synchronous registration wait uses a `5_000` ms default
+  budget (returning `{:error, %Zeroconf.Error{reason: :timeout}}` on expiry).
+
+  Unknown or duplicate option keys return
+  `{:error, %Zeroconf.Error{reason: :invalid_option}}`.
+
   ## Options
 
-    * `:name` (required) — service instance name.
-    * `:type` (required) — service type (for example `"_http._tcp"`).
-    * `:port` (required) — TCP/UDP port (`0..65535`).
+    * `:name` (required) — non-empty service instance name.
+    * `:type` (required) — non-empty service type (for example `"_http._tcp"`).
+    * `:port` (required) — TCP/UDP port (`0..65_535`).
     * `:txt` — RFC 6763 TXT entry list (default `[]`).
     * `:subtypes` — list of portable single DNS-SD subtype labels starting with
       `"_"` (`3..63` bytes each; default `[]`).
     * `:domain` — domain (default `"local"`).
     * `:host` — optional target hostname (default `nil`).
-    * `:interface_index` — network interface index (default `0`).
+    * `:interface_index` — network interface index (`0..0xFFFF_FFFF`, default `0`).
     * `:auto_rename` — allow daemon conflict renaming (default `false`).
+      Applies to service registrations only (aliases and raw records use
+      `:shared`).
     * `:owner` — monitored owner process (default `self()`).
 
-  ## Conflict and rename semantics
+  ## Conflict, rename, and `ref` validity semantics
 
     * With `auto_rename: false` (default): an initial conflict returns
       `{:error, :collision}`. If a late mDNS conflict occurs after registration
@@ -186,6 +359,8 @@ defmodule Zeroconf do
       updated `%Zeroconf.Service{}` with the new effective `name`, while the
       original `ref` stays active and usable for `update_service_txt/3`,
       further late renames, and `cancel/2`.
+    * `ref` remains valid until explicit `cancel/2`, `:owner` exit, or a
+      terminal backend error event.
   """
   @spec register_service(server(), keyword()) ::
           {:ok, ref(), Service.t()} | {:error, Backend.publish_error()}
@@ -195,6 +370,18 @@ defmodule Zeroconf do
 
   @doc """
   Updates the TXT record of an existing registered service handle in place.
+
+  Validates `txt` with RFC 6763 encoding rules before calling the backend
+  (returning `{:error, %Zeroconf.Error{reason: :invalid_txt}}` on invalid
+  entries). Returns `:ok` once the backend accepts the update,
+  `{:error, :not_found}` if `ref` is unknown or already retired (cancelled,
+  owner exited, or retired by a terminal event), or
+  `{:error, %Zeroconf.Error{}}` on failure (such as `:timeout` or
+  `:daemon_error`).
+
+  When an asynchronous update finishes with `:ok` after its caller exited or
+  its deadline expired, `Zeroconf.Server` rejects the reply and notifies
+  backends that implement `c:Zeroconf.Backend.cancel_pending/2`.
   """
   @spec update_service_txt(server(), ref(), txt()) :: :ok | {:error, :not_found | Error.t()}
   def update_service_txt(server, ref, txt) do
@@ -203,6 +390,17 @@ defmodule Zeroconf do
 
   @doc """
   Publishes an additional `.local` `A` or `AAAA` host alias for an explicit IP.
+
+  Returns `{:ok, ref}` once accepted by the backend, `{:error, :collision}` on
+  an initial conflict when `shared: false`, or `{:error, %Zeroconf.Error{}}` on
+  validation or backend error (including `:invalid_option`, `:invalid_rdata`,
+  and `:timeout`). The server monitors `:owner` and withdraws the alias when
+  `:owner` exits.
+
+  `:auto_rename` applies only to `register_service/2`, not host aliases. Use
+  `shared: true` when multiple records are permitted to coexist. A `ref` stays
+  valid until explicit `cancel/2`, `:owner` exit, or a terminal backend event
+  (which delivers `{ref, {:error, %Zeroconf.Error{}}}` once and retires `ref`).
 
   ## Options
 
@@ -220,7 +418,19 @@ defmodule Zeroconf do
   @doc """
   Publishes an arbitrary DNS resource record.
 
-  `record.ttl` must be a positive integer in `1..0xFFFF_FFFF`.
+  `record.ttl` must be a positive integer in `1..0xFFFF_FFFF` and
+  `byte_size(record.rdata) <= 65_535`. Returns `{:ok, ref}` once accepted by
+  the backend, `{:error, :collision}` on an initial conflict when
+  `shared: false`, or `{:error, %Zeroconf.Error{}}` on validation or backend
+  error. The server monitors `:owner` and withdraws the record when `:owner`
+  exits.
+
+  `:auto_rename` applies only to `register_service/2`, not arbitrary records.
+  Use `shared: true` when multiple records are permitted to coexist. A `ref`
+  stays valid until explicit `cancel/2`, `:owner` exit, or a terminal backend
+  event (which delivers `{ref, {:error, %Zeroconf.Error{}}}` once and retires
+  `ref`). Recoverable asynchronous errors (such as a rejected `update_record/4`)
+  keep `ref` active.
 
   ## Options
 
@@ -235,6 +445,17 @@ defmodule Zeroconf do
 
   @doc """
   Updates the `rdata` and `:ttl` of a registered record handle.
+
+  Returns `:ok` once the backend accepts the update, `{:error, :not_found}` if
+  `ref` is unknown or already retired, or `{:error, %Zeroconf.Error{}}` on
+  validation or backend error (including `:invalid_option`, `:timeout`, or
+  `:daemon_error`). Asynchronous recoverable errors delivered as
+  `{ref, {:error, %Zeroconf.Error{}}}` leave the underlying record registration
+  active; only terminal backend events retire `ref`.
+
+  When an asynchronous update finishes with `:ok` after its caller exited or
+  its deadline expired, `Zeroconf.Server` rejects the reply and notifies
+  backends that implement `c:Zeroconf.Backend.cancel_pending/2`.
 
   ## Options
 
@@ -260,7 +481,7 @@ defmodule Zeroconf do
   can be passed directly to `resolve_service/3`.
 
   By default (when `:into` is omitted), returns a lazy `Enumerable.t()` stream
-  of event payloads (`{:service_added, %Zeroconf.Instance{}}`,
+  of `t:browse_service_event/0` payloads (`{:service_added, %Zeroconf.Instance{}}`,
   `{:service_removed, %Zeroconf.Instance{}}`). Internal daemon batch markers
   (`:all_for_now`, `:done`) are excluded and never end the watch. Options are
   validated eagerly up front (raising `%Zeroconf.Error{reason: :invalid_option}`
@@ -279,18 +500,20 @@ defmodule Zeroconf do
   When `into: pid` is provided, immediately opens a subscription on `server`
   owned by `pid` and returns `{:ok, ref}` or `{:error, %Zeroconf.Error{}}`
   (including `{:error, %Zeroconf.Error{reason: :invalid_option}}` if `:into` is
-  not a `pid()` or another option is invalid). With a finite `:timeout`, one
-  monotonic deadline starts at the call and covers both setup and active
-  subscription lifetime (never reset by arriving events): if setup fails or
-  expires before a handle is established (including `timeout: 0`), returns
-  `{:error, %Zeroconf.Error{}}` without returning a ref or sending
-  `{ref, :timeout}`; once `{:ok, ref}` is returned, expiry cancels the backend
-  watch and delivers `{ref, :timeout}` once to `pid` (after which
-  `Zeroconf.cancel/2` returns `{:error, :not_found}`). Events are delivered to
-  `pid` as `{ref, event}` messages (`{:service_added, instance}`,
+  not a `pid()` or another option is invalid, and
+  `{:error, %Zeroconf.Error{reason: :disconnected}}` if `server` exits during
+  setup). With a finite `:timeout`, one monotonic deadline starts at the call
+  and covers both setup and active subscription lifetime (never reset by
+  arriving events): if setup fails or expires before a handle is established
+  (including `timeout: 0`), returns `{:error, %Zeroconf.Error{}}` without
+  returning a ref or sending `{ref, :timeout}`; once `{:ok, ref}` is returned,
+  expiry cancels the backend watch and delivers `{ref, :timeout}` once to `pid`
+  (after which `Zeroconf.cancel/2` returns `{:error, :not_found}`). Events are
+  delivered to `pid` as `{ref, event}` messages (`{:service_added, instance}`,
   `{:service_removed, instance}`, `:timeout`, `{:error, error}`) until
   `Zeroconf.cancel/2` is called, the deadline expires, a terminal error occurs,
-  or `pid` exits.
+  or `pid` exits. Monitor `server` if you need notification when the server
+  process itself crashes after `{:ok, ref}` is returned.
 
   ## Options
 
@@ -356,7 +579,8 @@ defmodule Zeroconf do
   Browses available DNS-SD service types.
 
   By default (when `:into` is omitted), returns a lazy `Enumerable.t()` stream
-  of event payloads (`{:service_type_added, type, domain, interface_index}`,
+  of `t:browse_service_type_event/0` payloads
+  (`{:service_type_added, type, domain, interface_index}`,
   `{:service_type_removed, type, domain, interface_index}`). Internal daemon
   batch markers (`:all_for_now`, `:done`) are excluded and never end the watch.
   Options are validated eagerly up front (raising
@@ -367,9 +591,10 @@ defmodule Zeroconf do
 
   When `into: pid` is provided, immediately subscribes on `server` with `pid`
   as the monitored owner and returns `{:ok, ref}` or
-  `{:error, %Zeroconf.Error{}}`, delivering `{ref, event}` messages (including
-  `{ref, :timeout}` once on finite expiry after `{:ok, ref}` is returned) to
-  `pid`.
+  `{:error, %Zeroconf.Error{}}` (catching setup exits as `:disconnected`),
+  delivering `{ref, event}` messages (including `{ref, :timeout}` once on
+  finite expiry after `{:ok, ref}` is returned) to `pid`. Monitor `server` if
+  you need notification when the server crashes after subscription.
 
   ## Options
 
@@ -406,7 +631,8 @@ defmodule Zeroconf do
   Browses advertised domains (`type: :browse | :register`).
 
   By default (when `:into` is omitted), returns a lazy `Enumerable.t()` stream
-  of event payloads (`{:domain_added, domain, interface_index}`,
+  of `t:browse_domain_event/0` payloads
+  (`{:domain_added, domain, interface_index}`,
   `{:domain_removed, domain, interface_index}`). Internal daemon batch markers
   (`:all_for_now`, `:done`) are excluded and never end the watch. Options are
   validated eagerly up front (raising
@@ -417,9 +643,10 @@ defmodule Zeroconf do
 
   When `into: pid` is provided, immediately subscribes on `server` with `pid`
   as the monitored owner and returns `{:ok, ref}` or
-  `{:error, %Zeroconf.Error{}}`, delivering `{ref, event}` messages (including
-  `{ref, :timeout}` once on finite expiry after `{:ok, ref}` is returned) to
-  `pid`.
+  `{:error, %Zeroconf.Error{}}` (catching setup exits as `:disconnected`),
+  delivering `{ref, event}` messages (including `{ref, :timeout}` once on
+  finite expiry after `{:ok, ref}` is returned) to `pid`. Monitor `server` if
+  you need notification when the server crashes after subscription.
 
   ## Options
 
@@ -456,7 +683,8 @@ defmodule Zeroconf do
   Continuously watches DNS resource records matching `name` and `rr_type`.
 
   By default (when `:into` is omitted), returns a lazy `Enumerable.t()` stream
-  of event payloads (`{:record_added, %Zeroconf.Record{}}`,
+  of `t:watch_record_event/0` payloads
+  (`{:record_added, %Zeroconf.Record{}}`,
   `{:record_removed, %Zeroconf.Record{}}`). Internal daemon batch markers
   (`:all_for_now`, `:done`) are excluded and never end the watch. Options are
   validated eagerly up front (raising
@@ -467,9 +695,10 @@ defmodule Zeroconf do
 
   When `into: pid` is provided, immediately subscribes on `server` with `pid`
   as the monitored owner and returns `{:ok, ref}` or
-  `{:error, %Zeroconf.Error{}}`, delivering `{ref, event}` messages (including
-  `{ref, :timeout}` once on finite expiry after `{:ok, ref}` is returned) to
-  `pid`.
+  `{:error, %Zeroconf.Error{}}` (catching setup exits as `:disconnected`),
+  delivering `{ref, event}` messages (including `{ref, :timeout}` once on
+  finite expiry after `{:ok, ref}` is returned) to `pid`. Monitor `server` if
+  you need notification when the server crashes after subscription.
 
   ## Options
 
@@ -519,15 +748,24 @@ defmodule Zeroconf do
   Resolves SRV + TXT metadata for `instance` and attaches a lazy `addresses`
   stream bounded by `:timeout` (default `5_000` ms).
 
+  Validation failures return `{:error, %Zeroconf.Error{reason: :invalid_option}}`
+  rather than raising. Metadata lookup failures (including timeout) return
+  `{:error, %Zeroconf.Error{}}`; if `server` is down or exits during the
+  metadata call, `GenServer.call` exits normally. When the resolved
+  `service.host` is `nil` or empty, `service.addresses` is `[]`.
+
   By default (`scoped: false`), `service.addresses` yields bare
   `:inet.ip_address()` tuples deduplicated by IP. Pass `scoped: true` to yield
   `{ip, interface_index}` tuples deduplicated by `{ip, interface_index}` so
   link-local IPv6 addresses reported on multiple interfaces retain their scope
-  ID.
+  ID. Like `resolve_host/3`, enumerating `service.addresses` halts cleanly with
+  empty or partial results on timeout, backend error, or server disconnect
+  without raising.
 
   ## Options
 
-    * `:timeout` — deadline in milliseconds (or `:infinity`), default `5_000`.
+    * `:timeout` — deadline in milliseconds (`0..0xFFFF_FFFF`) or `:infinity`
+      (default `5_000`).
     * `:family` — `:any` (default), `:inet`, or `:inet6`.
     * `:scoped` — boolean; when `true`, yields `{ip, interface_index}` tuples
       deduplicated by `{ip, interface_index}` instead of bare IP tuples
@@ -554,6 +792,14 @@ defmodule Zeroconf do
   Returns a lazy, deduplicated stream of address results resolved for `hostname`,
   bounded by `:timeout` (default `5_000` ms).
 
+  Arguments and options are validated eagerly up front (raising
+  `%Zeroconf.Error{reason: :invalid_option}` on invalid input). On enumeration,
+  `timeout: 0` yields `[]` immediately without opening a watch; finite expiry,
+  backend errors (other than `:invalid_option`), and server disconnects halt
+  cleanly with empty or partial results without raising. For error-aware
+  observation of operational failures, use `watch_record/4` or the other
+  continuous discovery functions (lazy stream rescue or `into: pid`).
+
   By default (`scoped: false`), yields bare `:inet.ip_address()` tuples
   deduplicated by IP. Pass `scoped: true` to yield `{ip, interface_index}`
   tuples deduplicated by `{ip, interface_index}`, preserving the interface
@@ -561,7 +807,8 @@ defmodule Zeroconf do
 
   ## Options
 
-    * `:timeout` — deadline in milliseconds (or `:infinity`), default `5_000`.
+    * `:timeout` — deadline in milliseconds (`0..0xFFFF_FFFF`) or `:infinity`
+      (default `5_000`).
     * `:family` — `:any` (default), `:inet`, or `:inet6`.
     * `:interface_index` — network interface index (`0` for all interfaces),
       default `0`.
@@ -586,6 +833,23 @@ defmodule Zeroconf do
   @doc """
   Returns a lazy, deduplicated stream of `%Zeroconf.Record{}` structs matching
   `name` and `rr_type`, bounded by `:timeout` (default `5_000` ms).
+
+  Arguments and options are validated eagerly up front (raising
+  `%Zeroconf.Error{reason: :invalid_option}` on invalid input). Records are
+  deduplicated by `{name, type, class, rdata, interface_index}`. On
+  enumeration, `timeout: 0` yields `[]` immediately without opening a watch;
+  finite expiry, backend errors (other than `:invalid_option`), and server
+  disconnects halt cleanly with empty or partial results without raising. To
+  distinguish empty timeouts from operational errors or disconnects, use
+  `watch_record/4` instead.
+
+  ## Options
+
+    * `:timeout` — deadline in milliseconds (`0..0xFFFF_FFFF`) or `:infinity`
+      (default `5_000`).
+    * `:class` — DNS record class, default `:in`.
+    * `:interface_index` — network interface index (`0` for all interfaces),
+      default `0`.
   """
   @spec query_record(server(), String.t(), rr_type(), keyword()) :: Enumerable.t()
   def query_record(server, name, rr_type, opts \\ []) do
@@ -594,6 +858,17 @@ defmodule Zeroconf do
 
   @doc """
   Performs a reverse lookup (`ip` → hostname).
+
+  Returns `{:ok, hostname}` on success or `{:error, %Zeroconf.Error{}}` on
+  invalid input, timeout, or daemon failure. If `server` is down or exits
+  during the lookup, `GenServer.call` exits normally.
+
+  ## Options
+
+    * `:timeout` — deadline in milliseconds (`0..0xFFFF_FFFF`) or `:infinity`
+      (default `5_000`).
+    * `:interface_index` — network interface index (`0` for all interfaces),
+      default `0`.
   """
   @spec resolve_address(server(), :inet.ip_address(), keyword()) ::
           {:ok, String.t()} | {:error, Error.t()}
@@ -608,8 +883,10 @@ defmodule Zeroconf do
   @doc """
   Forces active cache revalidation for `record` when supported by the backend.
 
+  Accepts observed records with `ttl: nil` (unknown TTL) or `0..0xFFFF_FFFF`.
   Returns `{:error, %Zeroconf.Error{reason: :unsupported}}` when the backend
-  does not implement `c:Zeroconf.Backend.reconfirm_record/2`.
+  does not implement `c:Zeroconf.Backend.reconfirm_record/2`, or
+  `{:error, %Zeroconf.Error{}}` on validation, timeout, or daemon errors.
   """
   @spec reconfirm_record(server(), Record.t()) :: :ok | {:error, Error.t()}
   def reconfirm_record(server, %Record{} = record) do

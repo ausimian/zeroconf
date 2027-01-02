@@ -89,18 +89,18 @@ defmodule Zeroconf.MixProject do
       groups_for_modules: [
         "Public API": [
           Zeroconf,
-          Zeroconf.Stream,
-          Zeroconf.Options,
           Zeroconf.Error,
           Zeroconf.Instance,
           Zeroconf.Service,
           Zeroconf.Record
         ],
-        Backend: [
+        "Backend Extension API": [
           Zeroconf.Backend
         ],
-        Server: [
-          Zeroconf.Server
+        "Internal / Supporting": [
+          Zeroconf.Server,
+          Zeroconf.Stream,
+          Zeroconf.Options
         ],
         Codecs: [
           Zeroconf.Codec,
