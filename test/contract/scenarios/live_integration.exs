@@ -244,7 +244,7 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
     assert {:ok, browse_ref} =
              Zeroconf.browse_services(zc, svc_type, domain: "local", into: self())
 
-    first = await_service_added!(browse_ref, svc_name, svc_type)
+    first = await_dual_stack_first_add!(browse_ref, svc_name, svc_type)
 
     # Establish active interfaces and verify dual-stack precondition when requested.
     assert {:ok, %Service{host: host}} = Zeroconf.resolve_service(zc, first, timeout: 5_000)
@@ -269,8 +269,12 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
         MapSet.new()
       end
 
-    # Drain any additional per-interface additions already queued during resolution.
-    extra_adds = collect_matching_events(browse_ref, :service_added, svc_name, svc_type, 100)
+    # Drain any additional events queued during the addition phase (before cancel).
+    {extra_adds, early_removes} = collect_service_events(browse_ref, svc_name, svc_type, 100)
+
+    assert early_removes == [],
+           "expected no :service_removed during addition phase before cancel, got #{inspect(early_removes)}"
+
     added = [first | extra_adds]
 
     added_by_if = Enum.frequencies_by(added, & &1.interface_index)
@@ -283,7 +287,13 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
     expected_ifs = MapSet.new(added, & &1.interface_index)
 
     assert :ok = Zeroconf.cancel(zc, reg_ref)
-    removed = collect_removals_for_interfaces(browse_ref, svc_name, svc_type, expected_ifs)
+
+    {removed, late_adds} =
+      collect_removals_for_interfaces(browse_ref, svc_name, svc_type, expected_ifs)
+
+    assert late_adds == [],
+           "expected no :service_added during removal phase after cancel, got #{inspect(late_adds)}"
+
     removed_by_if = Enum.frequencies_by(removed, & &1.interface_index)
 
     assert Enum.all?(removed_by_if, fn {_if_idx, count} -> count == 1 end),
@@ -647,6 +657,21 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
     end)
   end
 
+  defp await_dual_stack_first_add!(browse_ref, svc_name, svc_type) do
+    Helpers.await_event!(browse_ref, fn
+      {:service_added, %Instance{name: ^svc_name, type: ^svc_type} = inst} ->
+        {:match, inst}
+
+      {:service_removed, %Instance{name: ^svc_name, type: ^svc_type} = inst} ->
+        flunk(
+          "expected no :service_removed during addition phase before cancel, got #{inspect(inst)}"
+        )
+
+      _other ->
+        :continue
+    end)
+  end
+
   defp await_record_rdata!(watch_ref, rec_name, expected_rdata) do
     Helpers.await_event!(watch_ref, fn
       {:record_added, %Record{name: ^rec_name, type: :txt, rdata: ^expected_rdata} = rec} ->
@@ -657,58 +682,76 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
     end)
   end
 
-  defp collect_matching_events(ref, tag, name, type, window_ms) do
+  defp collect_service_events(ref, name, type, window_ms) do
     deadline = System.monotonic_time(:millisecond) + window_ms
-    do_collect_matching(ref, tag, name, type, deadline, [])
+    do_collect_service_events(ref, name, type, deadline, [], [])
   end
 
-  defp do_collect_matching(ref, tag, name, type, deadline, acc) do
+  defp do_collect_service_events(ref, name, type, deadline, adds, removes) do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
-      {^ref, {^tag, %Instance{name: ^name, type: ^type} = inst}} ->
-        do_collect_matching(ref, tag, name, type, deadline, [inst | acc])
+      {^ref, {:service_added, %Instance{name: ^name, type: ^type} = inst}} ->
+        do_collect_service_events(ref, name, type, deadline, [inst | adds], removes)
+
+      {^ref, {:service_removed, %Instance{name: ^name, type: ^type} = inst}} ->
+        do_collect_service_events(ref, name, type, deadline, adds, [inst | removes])
 
       {^ref, _other} ->
-        do_collect_matching(ref, tag, name, type, deadline, acc)
+        do_collect_service_events(ref, name, type, deadline, adds, removes)
     after
-      remaining -> Enum.reverse(acc)
+      remaining -> {Enum.reverse(adds), Enum.reverse(removes)}
     end
   end
 
   defp collect_removals_for_interfaces(ref, name, type, expected_ifs) do
-    deadline = System.monotonic_time(:millisecond) + 5_000
-    do_collect_removals(ref, name, type, expected_ifs, MapSet.new(), deadline, [])
+    state = %{
+      ref: ref,
+      name: name,
+      type: type,
+      expected_ifs: expected_ifs,
+      seen_ifs: MapSet.new(),
+      deadline: System.monotonic_time(:millisecond) + 5_000,
+      removes: [],
+      adds: []
+    }
+
+    do_collect_removals(state)
   end
 
-  defp do_collect_removals(ref, name, type, expected_ifs, seen_ifs, deadline, acc) do
+  defp do_collect_removals(%{expected_ifs: expected_ifs, seen_ifs: seen_ifs} = state) do
     if MapSet.subset?(expected_ifs, seen_ifs) do
-      extra = collect_matching_events(ref, :service_removed, name, type, 250)
-      Enum.reverse(acc) ++ extra
+      {extra_adds, extra_removes} =
+        collect_service_events(state.ref, state.name, state.type, 250)
+
+      {Enum.reverse(state.removes) ++ extra_removes, Enum.reverse(state.adds) ++ extra_adds}
     else
-      remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+      receive_removal_event(state)
+    end
+  end
 
-      receive do
-        {^ref, {:service_removed, %Instance{name: ^name, type: ^type} = inst}} ->
-          do_collect_removals(
-            ref,
-            name,
-            type,
-            expected_ifs,
-            MapSet.put(seen_ifs, inst.interface_index),
-            deadline,
-            [inst | acc]
-          )
+  defp receive_removal_event(%{ref: ref, name: name, type: type, deadline: deadline} = state) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
-        {^ref, _other} ->
-          do_collect_removals(ref, name, type, expected_ifs, seen_ifs, deadline, acc)
-      after
-        remaining ->
-          flunk(
-            "timed out waiting for :service_removed on interfaces #{inspect(expected_ifs)}, " <>
-              "got #{inspect(seen_ifs)}"
-          )
-      end
+    receive do
+      {^ref, {:service_removed, %Instance{name: ^name, type: ^type} = inst}} ->
+        do_collect_removals(%{
+          state
+          | seen_ifs: MapSet.put(state.seen_ifs, inst.interface_index),
+            removes: [inst | state.removes]
+        })
+
+      {^ref, {:service_added, %Instance{name: ^name, type: ^type} = inst}} ->
+        do_collect_removals(%{state | adds: [inst | state.adds]})
+
+      {^ref, _other} ->
+        do_collect_removals(state)
+    after
+      remaining ->
+        flunk(
+          "timed out waiting for :service_removed on interfaces #{inspect(state.expected_ifs)}, " <>
+            "got #{inspect(state.seen_ifs)}"
+        )
     end
   end
 

@@ -647,8 +647,251 @@ defmodule Zeroconf.Contract.MockFixture do
   end
 end
 
+defmodule Zeroconf.Contract.DualStackRegressionBackend do
+  @moduledoc false
+  @behaviour Zeroconf.Backend
+
+  alias Zeroconf.{Error, Instance, Service}
+
+  @impl Zeroconf.Backend
+  def init(opts) do
+    {:ok,
+     %{
+       mode: Keyword.get(opts, :mode, :clean),
+       next_id: 1,
+       active: MapSet.new(),
+       registered: %{},
+       browsers: %{}
+     }}
+  end
+
+  @impl Zeroconf.Backend
+  def register_service(opts, state) do
+    id = state.next_id
+    name = Keyword.fetch!(opts, :name)
+    type = Keyword.fetch!(opts, :type)
+    port = Keyword.fetch!(opts, :port)
+
+    service = %Service{
+      name: name,
+      type: type,
+      domain: "local",
+      host: "dual.local",
+      port: port,
+      txt: [],
+      interface_index: 2
+    }
+
+    inst = %Instance{name: name, type: type, domain: "local", interface_index: 2}
+
+    next_state = %{
+      state
+      | next_id: id + 1,
+        active: MapSet.put(state.active, id),
+        registered: Map.put(state.registered, id, inst)
+    }
+
+    {:ok, id, service, next_state}
+  end
+
+  @impl Zeroconf.Backend
+  def update_service_txt(_handle, _txt, state), do: {:ok, state}
+
+  @impl Zeroconf.Backend
+  def register_alias(_hostname, _ip, _opts, state),
+    do: {:error, Error.new(:unsupported), state}
+
+  @impl Zeroconf.Backend
+  def register_record(_record, _opts, state), do: {:error, Error.new(:unsupported), state}
+
+  @impl Zeroconf.Backend
+  def update_record(_handle, _rdata, _opts, state), do: {:ok, state}
+
+  @impl Zeroconf.Backend
+  def browse_services(type, _opts, state) do
+    id = state.next_id
+
+    for {_reg_id, %Instance{type: ^type} = inst} <- state.registered do
+      send(self(), {:dual_stack_event, id, {:service_added, inst}})
+
+      if state.mode == :early_remove do
+        send(self(), {:dual_stack_event, id, {:service_removed, inst}})
+      end
+    end
+
+    next_state = %{
+      state
+      | next_id: id + 1,
+        active: MapSet.put(state.active, id),
+        browsers: Map.put(state.browsers, id, type)
+    }
+
+    {:ok, id, next_state}
+  end
+
+  @impl Zeroconf.Backend
+  def browse_service_types(_opts, state), do: {:error, Error.new(:unsupported), state}
+
+  @impl Zeroconf.Backend
+  def browse_domains(_opts, state), do: {:error, Error.new(:unsupported), state}
+
+  @impl Zeroconf.Backend
+  def watch_record(_name, _rr_type, _opts, state), do: {:error, Error.new(:unsupported), state}
+
+  @impl Zeroconf.Backend
+  def resolve_service_meta(%Instance{} = inst, _opts, state) do
+    service = %Service{
+      name: inst.name,
+      type: inst.type,
+      domain: inst.domain,
+      host: "dual.local",
+      port: 42_105,
+      txt: [],
+      interface_index: inst.interface_index
+    }
+
+    {:ok, service, state}
+  end
+
+  @impl Zeroconf.Backend
+  def watch_host(_hostname, _opts, state) do
+    id = state.next_id
+    send(self(), {:dual_stack_event, id, {:address_added, {192, 0, 2, 10}, 2}})
+    send(self(), {:dual_stack_event, id, :done})
+
+    next_state = %{state | next_id: id + 1, active: MapSet.put(state.active, id)}
+    {:ok, id, next_state}
+  end
+
+  @impl Zeroconf.Backend
+  def resolve_address(_ip, _opts, state), do: {:error, Error.new(:unsupported), state}
+
+  @impl Zeroconf.Backend
+  def cancel(handle, state) do
+    case Map.pop(state.registered, handle) do
+      {%Instance{} = inst, next_registered} ->
+        emit_removal_events(state.browsers, inst, state.mode)
+
+        {:ok,
+         %{
+           state
+           | active: MapSet.delete(state.active, handle),
+             registered: next_registered
+         }}
+
+      {nil, _registered} ->
+        {:ok,
+         %{
+           state
+           | active: MapSet.delete(state.active, handle),
+             browsers: Map.delete(state.browsers, handle)
+         }}
+    end
+  end
+
+  defp emit_removal_events(browsers, %Instance{type: type} = inst, mode) do
+    for {browse_id, ^type} <- browsers do
+      send(self(), {:dual_stack_event, browse_id, {:service_removed, inst}})
+
+      if mode == :late_add do
+        send(self(), {:dual_stack_event, browse_id, {:service_added, inst}})
+      end
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def handle_info({:dual_stack_event, handle, payload}, state) do
+    {:ok, [{:event, handle, payload}], state}
+  end
+
+  def handle_info(_msg, state), do: {:ok, [], state}
+
+  @impl Zeroconf.Backend
+  def terminate(_reason, _state), do: :ok
+end
+
+defmodule Zeroconf.Contract.DualStackRegressionLiveFixture do
+  @moduledoc false
+  @behaviour Zeroconf.Contract.LiveFixture
+
+  alias Zeroconf.Contract.{DualStackRegressionBackend, Helpers}
+
+  @impl Zeroconf.Contract.LiveFixture
+  def backend, do: DualStackRegressionBackend
+
+  @impl Zeroconf.Contract.LiveFixture
+  def expected_os, do: :os.type()
+
+  @impl Zeroconf.Contract.LiveFixture
+  def capabilities, do: %{check_avahi_dual_stack_env: false}
+
+  @impl Zeroconf.Contract.LiveFixture
+  def platform_exceptions, do: %{}
+
+  @impl Zeroconf.Contract.LiveFixture
+  def start_server(opts) do
+    mode = Process.get(:dual_stack_regression_mode, :clean)
+
+    Zeroconf.start_link(
+      opts
+      |> Keyword.put_new(:backend, DualStackRegressionBackend)
+      |> Keyword.put_new(:backend_opts, mode: mode)
+    )
+  end
+
+  @impl Zeroconf.Contract.LiveFixture
+  def stop_server(zc), do: Helpers.stop_safely(zc)
+
+  @impl Zeroconf.Contract.LiveFixture
+  def live_handle_count(zc) do
+    %{backend_state: %{active: active}} = :sys.get_state(zc)
+    MapSet.size(active)
+  end
+
+  @impl Zeroconf.Contract.LiveFixture
+  def baseline_monitor_pids(_zc), do: []
+end
+
 defmodule Zeroconf.ContractSuiteTest do
   use ExUnit.Case, async: true
 
   use Zeroconf.Contract.FakeSuite, fixture: Zeroconf.Contract.MockFixture
+
+  alias Zeroconf.Contract.DualStackRegressionLiveFixture
+  alias Zeroconf.Contract.Scenarios.LiveIntegration
+
+  describe "live dual-stack phase event collector regressions" do
+    test "passes when add and remove phases contain only their expected events" do
+      Process.put(:dual_stack_regression_mode, :clean)
+      LiveIntegration.run_dual_stack_browse_identity(DualStackRegressionLiveFixture, &on_exit/1)
+    end
+
+    test "fails if an early :service_removed arrives during the addition phase" do
+      Process.put(:dual_stack_regression_mode, :early_remove)
+
+      err =
+        assert_raise ExUnit.AssertionError, fn ->
+          LiveIntegration.run_dual_stack_browse_identity(
+            DualStackRegressionLiveFixture,
+            &on_exit/1
+          )
+        end
+
+      assert err.message =~ ":service_removed during addition phase"
+    end
+
+    test "fails if a late :service_added arrives during the removal phase" do
+      Process.put(:dual_stack_regression_mode, :late_add)
+
+      err =
+        assert_raise ExUnit.AssertionError, fn ->
+          LiveIntegration.run_dual_stack_browse_identity(
+            DualStackRegressionLiveFixture,
+            &on_exit/1
+          )
+        end
+
+      assert err.message =~ ":service_added during removal phase"
+    end
+  end
 end
