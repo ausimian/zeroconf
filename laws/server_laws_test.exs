@@ -238,6 +238,13 @@ defmodule Zeroconf.ServerLawCollector do
   end
 
   @impl Lynx.Collector
+  def collect(
+        {:call, {:with_deadline_token, _deadline, _call_token, inner}, reply, _from},
+        history
+      ) do
+    collect_call(inner, unwrap_handoff_reply(reply), history)
+  end
+
   def collect({:call, {:with_deadline, _deadline, inner}, reply, _from}, history) do
     collect_call(inner, unwrap_handoff_reply(reply), history)
   end

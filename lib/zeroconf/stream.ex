@@ -83,7 +83,7 @@ defmodule Zeroconf.Stream do
 
     Stream.resource(
       fn ->
-        start_watch(server, timeout, fn target, server_deadline ->
+        start_watch(server, timeout, fn target, server_deadline, call_token ->
           Server.watch_host_until(
             target,
             hostname,
@@ -92,7 +92,8 @@ defmodule Zeroconf.Stream do
               interface_index: interface_index,
               owner: self()
             ],
-            server_deadline
+            server_deadline,
+            call_token
           )
         end)
       end,
@@ -129,7 +130,7 @@ defmodule Zeroconf.Stream do
 
     Stream.resource(
       fn ->
-        start_watch(server, timeout, fn target, server_deadline ->
+        start_watch(server, timeout, fn target, server_deadline, call_token ->
           Server.watch_record_until(
             target,
             name,
@@ -139,7 +140,8 @@ defmodule Zeroconf.Stream do
               interface_index: interface_index,
               owner: self()
             ],
-            server_deadline
+            server_deadline,
+            call_token
           )
         end)
       end,
@@ -180,14 +182,26 @@ defmodule Zeroconf.Stream do
     end
   end
 
-  defp start_watch_safe(target, watch_timeout, start_fun) do
-    case start_fun.(target, watch_timeout) do
-      {:ok, ref} -> {:ok, ref}
-      {:error, %Error{reason: :invalid_option} = err} -> {:invalid_option, err}
-      {:error, _reason} -> :error
+  defp start_watch_safe(target, server_deadline, start_fun) do
+    call_token = if server_deadline == :infinity, do: nil, else: make_ref()
+
+    try do
+      case start_fun.(target, server_deadline, call_token) do
+        {:ok, ref} -> {:ok, ref}
+        {:error, %Error{reason: :invalid_option} = err} -> {:invalid_option, err}
+        {:error, _reason} -> :error
+      end
+    catch
+      :exit, {:timeout, _} ->
+        if call_token != nil do
+          Server.abandon_call(target, call_token)
+        end
+
+        :error
+
+      :exit, _reason ->
+        :error
     end
-  catch
-    :exit, _reason -> :error
   end
 
   defp next_address(:halted, _family), do: {:halt, :halted}

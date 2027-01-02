@@ -205,8 +205,10 @@ defmodule Zeroconf.StreamTest do
 
       assert [^ip] = Enum.take(service.addresses, 1)
 
-      assert_receive {:mock_backend,
-                      {:watch_host, "myapp.local", [family: :inet, interface_index: 3]}}
+      assert_receive {:mock_backend, {:watch_host, "myapp.local", watch_opts}}
+      assert watch_opts[:family] == :inet
+      assert watch_opts[:interface_index] == 3
+      assert is_integer(watch_opts[:deadline])
 
       assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
     end
@@ -351,42 +353,64 @@ defmodule Zeroconf.StreamTest do
       assert_receive {:mock_backend, {:backend_cancel_pending, ^tok2, 1}}
     end
 
-    test "delayed dispatch while server is suspended does not leave an orphaned watch_host or watch_record handle" do
-      server = start_server(pending_ops: [:watch_host, :watch_record])
+    test "delayed dispatch while server is suspended returns promptly within timeout and leaves no stray events or orphaned watches" do
+      ip = {192, 168, 1, 77}
+      rec = %Record{name: "host.local", type: :txt, rdata: <<3, "k=v">>}
 
-      # Suspend the server, enumerate resolve_host(timeout: 20) until it returns [],
-      # then resume and verify no backend watch or registry entry is orphaned.
+      server =
+        start_server(
+          watch_host_events: [{:address_added, ip, 0}],
+          watch_record_events: [{:record_added, rec}]
+        )
+
+      # Suspend the server and enumerate from this living process with timeout: 10.
+      # Both streams must return [] within ~10 ms (well under 200 ms, NOT 1,000+ ms).
       :sys.suspend(server)
 
-      host_task =
-        Task.async(fn ->
-          ZStream.resolve_host(server, "host.local", timeout: 20) |> Enum.to_list()
-        end)
+      t0 = System.monotonic_time(:millisecond)
+      assert [] == ZStream.resolve_host(server, "host.local", timeout: 10) |> Enum.to_list()
+      elapsed_host = System.monotonic_time(:millisecond) - t0
+      assert elapsed_host < 200
 
-      assert [] == Task.await(host_task, 5_000)
+      t1 = System.monotonic_time(:millisecond)
+      assert [] == ZStream.query_record(server, "host.local", :txt, timeout: 10) |> Enum.to_list()
+      elapsed_rec = System.monotonic_time(:millisecond) - t1
+      assert elapsed_rec < 200
 
-      rec_task =
-        Task.async(fn ->
-          ZStream.query_record(server, "host.local", :txt, timeout: 20) |> Enum.to_list()
-        end)
-
-      assert [] == Task.await(rec_task, 5_000)
-
+      # Resume while this enumerator process is still alive.
       :sys.resume(server)
 
-      # Sync with server and complete any pending watch if one had been started.
-      _ = :sys.get_state(server)
+      # Sync with server and verify no backend watch started, no stray events arrived,
+      # and neither core nor backend registry retained a watch.
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+      assert state.pending == %{}
+      assert state.pending_monitors == %{}
+      assert state.provisional_handoffs == %{}
+      assert state.provisional_monitors == %{}
+      assert MapSet.size(state.backend_state.active) == 0
 
-      receive do
-        {:mock_backend, {:pending_started, _op, tok, _}} ->
-          send(server, {:mock_pending_reply, tok, {:handle, "/watch/late"}})
-          _ = :sys.get_state(server)
-      after
-        0 -> :ok
-      end
-
-      refute_receive {:mock_backend, {:pending_started, _, _, _}}
+      refute_receive {:mock_backend, {:watch_host, _, _}}
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
       refute_receive {:mock_backend, {:handle_allocated, _, _}}
+      refute_receive {:zeroconf, _, _}
+    end
+
+    test "suspended async backend watch_host and watch_record return promptly and leave no orphaned watches" do
+      server = start_server(pending_ops: [:watch_host, :watch_record])
+
+      :sys.suspend(server)
+
+      t0 = System.monotonic_time(:millisecond)
+      assert [] == ZStream.resolve_host(server, "host.local", timeout: 10) |> Enum.to_list()
+      assert System.monotonic_time(:millisecond) - t0 < 200
+
+      t1 = System.monotonic_time(:millisecond)
+      assert [] == ZStream.query_record(server, "host.local", :txt, timeout: 10) |> Enum.to_list()
+      assert System.monotonic_time(:millisecond) - t1 < 200
+
+      :sys.resume(server)
 
       state = :sys.get_state(server)
       assert state.registry.refs == %{}
@@ -395,27 +419,67 @@ defmodule Zeroconf.StreamTest do
       assert state.pending_monitors == %{}
       assert state.provisional_handoffs == %{}
       assert state.provisional_monitors == %{}
+      assert MapSet.size(state.backend_state.active) == 0
+
+      refute_receive {:mock_backend, {:pending_started, _, _, _}}
+      refute_receive {:zeroconf, _, _}
     end
 
-    test "slow synchronous watch_host and watch_record exceeding stream timeout cancel handle once and leave registry empty" do
-      server = start_server(sync_delay_ms: [watch_host: 100, watch_record: 100])
+    test "tight timeout racing with immediate watch_host and watch_record setup never leaks watches or delivers stray events" do
+      ip = {192, 168, 1, 88}
+      rec = %Record{name: "race.local", type: :txt, rdata: <<3, "r=1">>}
 
-      assert [] ==
-               ZStream.resolve_host(server, "slow-sync.local", timeout: 30) |> Enum.to_list()
+      server =
+        start_server(
+          watch_host_events: [{:address_added, ip, 0}],
+          watch_record_events: [{:record_added, rec}]
+        )
 
-      assert_receive {:mock_backend, {:handle_allocated, :watch_host, host_id, _, _}}
-      assert_receive {:mock_backend, {:backend_cancel, ^host_id, 1}}
-
-      assert [] ==
-               ZStream.query_record(server, "slow-sync.local", :txt, timeout: 30)
-               |> Enum.to_list()
-
-      assert_receive {:mock_backend, {:handle_allocated, :watch_record, rec_id, _, _, _}}
-      assert_receive {:mock_backend, {:backend_cancel, ^rec_id, 1}}
+      for _ <- 1..30 do
+        _ = ZStream.resolve_host(server, "race.local", timeout: 0) |> Enum.to_list()
+        _ = ZStream.query_record(server, "race.local", :txt, timeout: 0) |> Enum.to_list()
+      end
 
       state = :sys.get_state(server)
       assert state.registry.refs == %{}
       assert state.registry.monitors == %{}
+      assert state.pending == %{}
+      assert state.pending_monitors == %{}
+      assert state.provisional_handoffs == %{}
+      assert state.provisional_monitors == %{}
+      assert MapSet.size(state.backend_state.active) == 0
+      refute_receive {:zeroconf, _, _}
+    end
+
+    test "slow synchronous watch_host and watch_record exceeding stream timeout return promptly, cancel once, and leave registry empty" do
+      server = start_server(sync_delay_ms: [watch_host: 120, watch_record: 120])
+
+      t0 = System.monotonic_time(:millisecond)
+
+      assert [] ==
+               ZStream.resolve_host(server, "slow-sync.local", timeout: 20) |> Enum.to_list()
+
+      assert System.monotonic_time(:millisecond) - t0 < 100
+      assert_receive {:mock_backend, {:handle_allocated, :watch_host, host_id, _, _}}, 500
+      assert_receive {:mock_backend, {:backend_cancel, ^host_id, 1}}, 500
+
+      t1 = System.monotonic_time(:millisecond)
+
+      assert [] ==
+               ZStream.query_record(server, "slow-sync.local", :txt, timeout: 20)
+               |> Enum.to_list()
+
+      assert System.monotonic_time(:millisecond) - t1 < 100
+      assert_receive {:mock_backend, {:handle_allocated, :watch_record, rec_id, _, _, _}}, 500
+      assert_receive {:mock_backend, {:backend_cancel, ^rec_id, 1}}, 500
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+      assert state.provisional_handoffs == %{}
+      assert state.provisional_monitors == %{}
+      assert MapSet.size(state.backend_state.active) == 0
+      refute_receive {:zeroconf, _, _}
     end
   end
 end

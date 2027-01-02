@@ -38,6 +38,17 @@ defmodule Zeroconf.Backend do
   """
   @type token :: term()
 
+  @typedoc """
+  Monotonic millisecond deadline (`System.monotonic_time(:millisecond)`) by
+  which a backend operation must complete, or `:infinity` when unbounded.
+
+  `Zeroconf.Server` includes `:deadline` in the normalised `opts` keyword list
+  passed to option-taking backend callbacks so asynchronous backends can enforce
+  the caller's exact budget across daemon setup and IPC without adding separate
+  inner timeouts. Backends that do not need `:deadline` may safely ignore it.
+  """
+  @type deadline :: integer() | :infinity
+
   @typedoc "Error returned by publishing callbacks; `:collision` indicates a name/record conflict."
   @type publish_error :: :collision | Error.t()
 
@@ -96,9 +107,10 @@ defmodule Zeroconf.Backend do
   Registers a DNS-SD service (PTR + SRV + TXT + optional subtypes).
 
   `opts` is normalised by `Zeroconf.Server` and includes `:name`, `:type`,
-  `:port`, `:txt`, `:subtypes`, `:domain`, `:host`, `:interface_index`, and
-  `:auto_rename`. May return `{:pending, token, state}` and complete
-  asynchronously via `{:pending_reply, token, result}` from `c:handle_info/2`.
+  `:port`, `:txt`, `:subtypes`, `:domain`, `:host`, `:interface_index`,
+  `:auto_rename`, and `:deadline` (`t:deadline/0`). May return
+  `{:pending, token, state}` and complete asynchronously via
+  `{:pending_reply, token, result}` from `c:handle_info/2`.
   """
   @callback register_service(opts :: keyword(), state()) ::
               {:ok, handle(), Service.t(), state()}
@@ -115,8 +127,9 @@ defmodule Zeroconf.Backend do
   Publishes an additional `.local` `A` or `AAAA` host alias for an explicit IP.
 
   `opts` is normalised by `Zeroconf.Server` and includes `:interface_index`,
-  `:ttl`, and `:shared`. May return `{:pending, token, state}` and complete
-  asynchronously via `{:pending_reply, token, result}` from `c:handle_info/2`.
+  `:ttl`, `:shared`, and `:deadline` (`t:deadline/0`). May return
+  `{:pending, token, state}` and complete asynchronously via
+  `{:pending_reply, token, result}` from `c:handle_info/2`.
   """
   @callback register_alias(
               hostname :: String.t(),
@@ -131,9 +144,10 @@ defmodule Zeroconf.Backend do
   @doc """
   Publishes an arbitrary DNS resource record.
 
-  `opts` is normalised by `Zeroconf.Server` and includes `:shared`. May return
-  `{:pending, token, state}` and complete asynchronously via
-  `{:pending_reply, token, result}` from `c:handle_info/2`.
+  `opts` is normalised by `Zeroconf.Server` and includes `:shared` and
+  `:deadline` (`t:deadline/0`). May return `{:pending, token, state}` and
+  complete asynchronously via `{:pending_reply, token, result}` from
+  `c:handle_info/2`.
   """
   @callback register_record(record :: Record.t(), opts :: keyword(), state()) ::
               {:ok, handle(), state()}
@@ -142,6 +156,9 @@ defmodule Zeroconf.Backend do
 
   @doc """
   Updates the `rdata` and `:ttl` of a previously registered record handle.
+
+  `opts` is normalised by `Zeroconf.Server` and includes `:ttl` and `:deadline`
+  (`t:deadline/0`).
   """
   @callback update_record(handle(), rdata :: binary(), opts :: keyword(), state()) ::
               {:ok, state()} | {:pending, token(), state()} | {:error, Error.t(), state()}
@@ -149,8 +166,8 @@ defmodule Zeroconf.Backend do
   @doc """
   Starts browsing DNS-SD services of `type` (for example `"_http._tcp"`).
 
-  `opts` is normalised by `Zeroconf.Server` and includes `:domain` and
-  `:interface_index`.
+  `opts` is normalised by `Zeroconf.Server` and includes `:domain`,
+  `:interface_index`, and `:deadline` (`t:deadline/0`).
   """
   @callback browse_services(type :: String.t(), opts :: keyword(), state()) ::
               {:ok, handle(), state()}
@@ -160,8 +177,8 @@ defmodule Zeroconf.Backend do
   @doc """
   Starts browsing available DNS-SD service types.
 
-  `opts` is normalised by `Zeroconf.Server` and includes `:domain` and
-  `:interface_index`.
+  `opts` is normalised by `Zeroconf.Server` and includes `:domain`,
+  `:interface_index`, and `:deadline` (`t:deadline/0`).
   """
   @callback browse_service_types(opts :: keyword(), state()) ::
               {:ok, handle(), state()}
@@ -171,8 +188,8 @@ defmodule Zeroconf.Backend do
   @doc """
   Starts browsing advertised domains (`type: :browse | :register`).
 
-  `opts` is normalised by `Zeroconf.Server` and includes `:type` and
-  `:interface_index`.
+  `opts` is normalised by `Zeroconf.Server` and includes `:type`,
+  `:interface_index`, and `:deadline` (`t:deadline/0`).
   """
   @callback browse_domains(opts :: keyword(), state()) ::
               {:ok, handle(), state()}
@@ -182,8 +199,8 @@ defmodule Zeroconf.Backend do
   @doc """
   Starts a continuous watch for DNS records matching `name` and `rr_type`.
 
-  `opts` is normalised by `Zeroconf.Server` and includes `:class` and
-  `:interface_index`.
+  `opts` is normalised by `Zeroconf.Server` and includes `:class`,
+  `:interface_index`, and `:deadline` (`t:deadline/0`).
   """
   @callback watch_record(
               name :: String.t(),
@@ -198,10 +215,10 @@ defmodule Zeroconf.Backend do
   @doc """
   Resolves SRV + TXT metadata for a discovered `%Zeroconf.Instance{}`.
 
-  `opts` is normalised by `Zeroconf.Server` and includes `:timeout` and
-  `:family`. `Zeroconf.Stream.resolve_service/3` attaches the lazy `addresses`
-  stream on top of the returned `%Zeroconf.Service{}`. May return
-  `{:pending, token, state}` and complete asynchronously via
+  `opts` is normalised by `Zeroconf.Server` and includes `:timeout`, `:family`,
+  and `:deadline` (`t:deadline/0`). `Zeroconf.Stream.resolve_service/3` attaches
+  the lazy `addresses` stream on top of the returned `%Zeroconf.Service{}`. May
+  return `{:pending, token, state}` and complete asynchronously via
   `{:pending_reply, token, result}` from `c:handle_info/2`.
   """
   @callback resolve_service_meta(instance :: Instance.t(), opts :: keyword(), state()) ::
@@ -211,6 +228,9 @@ defmodule Zeroconf.Backend do
 
   @doc """
   Starts watching resolved `:inet.ip_address()` tuples for `hostname`.
+
+  `opts` is normalised by `Zeroconf.Server` and includes `:family`,
+  `:interface_index`, and `:deadline` (`t:deadline/0`).
 
   Emits `{:address_added, ip, interface_index}` (and optionally
   `{:address_removed, ip, interface_index}`, `:all_for_now`, `:done`, or
@@ -224,9 +244,10 @@ defmodule Zeroconf.Backend do
   @doc """
   Performs a reverse lookup (`ip` → hostname).
 
-  `opts` is normalised by `Zeroconf.Server` and includes `:timeout` and
-  `:interface_index`. May return `{:pending, token, state}` and complete
-  asynchronously via `{:pending_reply, token, result}` from `c:handle_info/2`.
+  `opts` is normalised by `Zeroconf.Server` and includes `:timeout`,
+  `:interface_index`, and `:deadline` (`t:deadline/0`). May return
+  `{:pending, token, state}` and complete asynchronously via
+  `{:pending_reply, token, result}` from `c:handle_info/2`.
   """
   @callback resolve_address(ip :: :inet.ip_address(), opts :: keyword(), state()) ::
               {:ok, String.t(), state()}
