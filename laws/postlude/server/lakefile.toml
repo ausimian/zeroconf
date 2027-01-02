@@ -21,8 +21,10 @@ srcDir = "../../../tmp/Zeroconf.ServerLawsTest/laws-Server"
 leanOptions = { linter.unusedVariables = false }
 roots = [
   "Elixir.Zeroconf.Error",
+  "Elixir.Zeroconf.Record",
   "Elixir.Zeroconf.Codec.Rdata",
   "Elixir.Zeroconf.Codec.Txt",
+  "Elixir.Zeroconf.Options",
   "Elixir.Zeroconf.Machine.Registry",
   "Elixir.Zeroconf.ServerLawBackend",
   "Elixir.Zeroconf.ServerLawCollector",

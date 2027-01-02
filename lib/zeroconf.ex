@@ -26,13 +26,14 @@ defmodule Zeroconf do
       Zeroconf.Service,
       Zeroconf.Record,
       Zeroconf.Codec,
+      Zeroconf.Options,
       Zeroconf.Machine,
       Zeroconf.Backend,
       Zeroconf.Server
     ],
     exports: :all
 
-  alias Zeroconf.{Backend, Error, Instance, Record, Server, Service}
+  alias Zeroconf.{Backend, Error, Instance, Options, Record, Server, Service}
 
   @avahi_backend :"Elixir.Zeroconf.Avahi"
   @bonjour_backend :"Elixir.Zeroconf.Bonjour"
@@ -73,21 +74,23 @@ defmodule Zeroconf do
     * `:name` — optional registered `GenServer` name.
     * `:backend` — optional module implementing `Zeroconf.Backend`
       (auto-detected from `:os.type()` when omitted).
-    * `:backend_opts` — keyword options forwarded to `backend.init/1`.
+    * `:backend_opts` — keyword options forwarded verbatim to `backend.init/1`.
+
+  Unknown or duplicate top-level option keys fail with
+  `{:error, %Zeroconf.Error{reason: :invalid_option}}`.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
-    if Keyword.keyword?(opts) do
-      case resolve_backend(opts) do
-        {:ok, backend} ->
-          server_opts = Keyword.put(opts, :backend, backend)
-          Server.start_link(server_opts)
+    with {:ok, %{name: name, backend: maybe_backend, backend_opts: backend_opts}} <-
+           Options.parse_start_link_opts(opts, false),
+         {:ok, backend} <- resolve_backend(maybe_backend) do
+      server_opts =
+        case name do
+          nil -> [backend: backend, backend_opts: backend_opts]
+          _ -> [name: name, backend: backend, backend_opts: backend_opts]
+        end
 
-        {:error, %Error{} = err} ->
-          {:error, err}
-      end
-    else
-      {:error, Error.new(:invalid_option, opts)}
+      Server.start_link(server_opts)
     end
   end
 
@@ -126,7 +129,7 @@ defmodule Zeroconf do
   """
   @spec register_service(server(), keyword()) ::
           {:ok, ref(), Service.t()} | {:error, Backend.publish_error()}
-  def register_service(server, opts) when is_list(opts) do
+  def register_service(server, opts) do
     Server.register_service(server, opts)
   end
 
@@ -143,19 +146,21 @@ defmodule Zeroconf do
 
   ## Options
 
-    * `:interface_index` — network interface index (default `0`).
-    * `:ttl` — record TTL in seconds (default `120`).
+    * `:interface_index` — network interface index (`0..0xFFFF_FFFF`, default `0`).
+    * `:ttl` — positive record TTL in seconds (`1..0xFFFF_FFFF`, default `120`).
     * `:shared` — `false` for unique record (default), `true` for shared.
     * `:owner` — monitored owner process (default `self()`).
   """
   @spec register_alias(server(), String.t(), :inet.ip_address(), keyword()) ::
           {:ok, ref()} | {:error, Backend.publish_error()}
-  def register_alias(server, hostname, ip, opts \\ []) when is_list(opts) do
+  def register_alias(server, hostname, ip, opts \\ []) do
     Server.register_alias(server, hostname, ip, opts)
   end
 
   @doc """
   Publishes an arbitrary DNS resource record.
+
+  `record.ttl` must be a positive integer in `1..0xFFFF_FFFF`.
 
   ## Options
 
@@ -164,7 +169,7 @@ defmodule Zeroconf do
   """
   @spec register_record(server(), Record.t(), keyword()) ::
           {:ok, ref()} | {:error, Backend.publish_error()}
-  def register_record(server, %Record{} = record, opts \\ []) when is_list(opts) do
+  def register_record(server, %Record{} = record, opts \\ []) do
     Server.register_record(server, record, opts)
   end
 
@@ -173,11 +178,11 @@ defmodule Zeroconf do
 
   ## Options
 
-    * `:ttl` — updated TTL in seconds (default `120`).
+    * `:ttl` — updated positive TTL in seconds (`1..0xFFFF_FFFF`, default `120`).
   """
   @spec update_record(server(), ref(), binary(), keyword()) ::
           :ok | {:error, :not_found | Error.t()}
-  def update_record(server, ref, rdata, opts \\ []) when is_list(opts) do
+  def update_record(server, ref, rdata, opts \\ []) do
     Server.update_record(server, ref, rdata, opts)
   end
 
@@ -191,7 +196,7 @@ defmodule Zeroconf do
   Delivers `{:zeroconf, ref, event}` messages to `:owner` (default `self()`).
   """
   @spec browse_services(server(), String.t(), keyword()) :: {:ok, ref()} | {:error, Error.t()}
-  def browse_services(server, type, opts \\ []) when is_list(opts) do
+  def browse_services(server, type, opts \\ []) do
     Server.browse_services(server, type, opts)
   end
 
@@ -201,7 +206,7 @@ defmodule Zeroconf do
   Delivers `{:zeroconf, ref, event}` messages to `:owner` (default `self()`).
   """
   @spec browse_service_types(server(), keyword()) :: {:ok, ref()} | {:error, Error.t()}
-  def browse_service_types(server, opts \\ []) when is_list(opts) do
+  def browse_service_types(server, opts \\ []) do
     Server.browse_service_types(server, opts)
   end
 
@@ -211,7 +216,7 @@ defmodule Zeroconf do
   Delivers `{:zeroconf, ref, event}` messages to `:owner` (default `self()`).
   """
   @spec browse_domains(server(), keyword()) :: {:ok, ref()} | {:error, Error.t()}
-  def browse_domains(server, opts \\ []) when is_list(opts) do
+  def browse_domains(server, opts \\ []) do
     Server.browse_domains(server, opts)
   end
 
@@ -223,7 +228,7 @@ defmodule Zeroconf do
   """
   @spec watch_record(server(), String.t(), rr_type(), keyword()) ::
           {:ok, ref()} | {:error, Error.t()}
-  def watch_record(server, name, rr_type, opts \\ []) when is_list(opts) do
+  def watch_record(server, name, rr_type, opts \\ []) do
     Server.watch_record(server, name, rr_type, opts)
   end
 
@@ -265,7 +270,7 @@ defmodule Zeroconf do
   """
   @spec resolve_address(server(), :inet.ip_address(), keyword()) ::
           {:ok, String.t()} | {:error, Error.t()}
-  def resolve_address(server, ip, opts \\ []) when is_list(opts) do
+  def resolve_address(server, ip, opts \\ []) do
     Server.resolve_address(server, ip, opts)
   end
 
@@ -294,18 +299,8 @@ defmodule Zeroconf do
   def detect_backend({:unix, :darwin}), do: ensure_backend_loaded(@bonjour_backend)
   def detect_backend(os_type), do: {:error, Error.new(:unsupported, {:os_type, os_type})}
 
-  defp resolve_backend(opts) do
-    case Keyword.get(opts, :backend) do
-      nil ->
-        detect_backend(:os.type())
-
-      backend when is_atom(backend) ->
-        ensure_backend_loaded(backend)
-
-      other ->
-        {:error, Error.new(:invalid_option, {:backend, other})}
-    end
-  end
+  defp resolve_backend(nil), do: detect_backend(:os.type())
+  defp resolve_backend(backend) when is_atom(backend), do: ensure_backend_loaded(backend)
 
   defp ensure_backend_loaded(backend) do
     if Code.ensure_loaded?(backend) do

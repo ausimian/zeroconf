@@ -25,16 +25,13 @@ defmodule Zeroconf.Stream do
       stays open until the backend signals `:done` or `{:error, _}`, the server
       exits, or the consumer halts early (for example via `Enum.take/2`).
 
-  Invalid caller options (such as negative timeouts, unknown address families,
-  or malformed option lists) raise `%Zeroconf.Error{reason: :invalid_option}`
-  up front rather than masking programming errors as empty timeouts.
+  Invalid caller options (such as unknown or duplicate keys, negative timeouts,
+  unknown address families, or malformed option lists) raise
+  `%Zeroconf.Error{reason: :invalid_option}` up front rather than masking
+  programming errors as empty timeouts.
   """
 
-  alias Zeroconf.{Error, Instance, Record, Server, Service}
-
-  @default_timeout 5_000
-  @max_u16 65_535
-  @max_timeout 0xFFFF_FFFF
+  alias Zeroconf.{Error, Instance, Options, Record, Server, Service}
 
   @doc """
   Resolves SRV + TXT metadata for `instance` and attaches a lazy `addresses`
@@ -48,11 +45,12 @@ defmodule Zeroconf.Stream do
   @spec resolve_service(GenServer.server(), Instance.t(), keyword()) ::
           {:ok, Service.t()} | {:error, Error.t()}
   def resolve_service(server, %Instance{} = instance, opts \\ []) do
-    if Keyword.keyword?(opts) do
-      timeout = Keyword.get(opts, :timeout, @default_timeout)
-      family = Keyword.get(opts, :family, :any)
+    with :ok <- Options.validate_instance(instance),
+         {:ok, parsed_opts} <- Options.parse_resolve_service_opts(opts) do
+      timeout = Keyword.fetch!(parsed_opts, :timeout)
+      family = Keyword.fetch!(parsed_opts, :family)
 
-      case Server.resolve_service_meta(server, instance, opts) do
+      case Server.resolve_service_meta(server, instance, parsed_opts) do
         {:ok, %Service{host: host, interface_index: interface_index} = service}
         when is_binary(host) and byte_size(host) > 0 ->
           addresses =
@@ -70,8 +68,6 @@ defmodule Zeroconf.Stream do
         {:error, _reason} = error ->
           error
       end
-    else
-      {:error, Error.new(:invalid_option, {:opts, opts})}
     end
   end
 
@@ -92,16 +88,10 @@ defmodule Zeroconf.Stream do
   """
   @spec resolve_host(GenServer.server(), String.t(), keyword()) :: Enumerable.t()
   def resolve_host(server, hostname, opts \\ []) do
-    validate_non_empty_binary!(hostname, :hostname)
-    validate_keyword_list!(opts)
-
-    timeout = Keyword.get(opts, :timeout, @default_timeout)
-    family = Keyword.get(opts, :family, :any)
-    interface_index = Keyword.get(opts, :interface_index, 0)
-
-    validate_timeout!(timeout)
-    validate_family!(family)
-    validate_non_neg_integer!(interface_index, :interface_index)
+    parsed_opts = validate_resolve_host!(hostname, opts)
+    timeout = Keyword.fetch!(parsed_opts, :timeout)
+    family = Keyword.fetch!(parsed_opts, :family)
+    interface_index = Keyword.fetch!(parsed_opts, :interface_index)
 
     Stream.resource(
       fn ->
@@ -142,17 +132,10 @@ defmodule Zeroconf.Stream do
   @spec query_record(GenServer.server(), String.t(), Record.rr_type(), keyword()) ::
           Enumerable.t()
   def query_record(server, name, rr_type, opts \\ []) do
-    validate_non_empty_binary!(name, :name)
-    validate_rr_type!(rr_type)
-    validate_keyword_list!(opts)
-
-    timeout = Keyword.get(opts, :timeout, @default_timeout)
-    rr_class = Keyword.get(opts, :class, :in)
-    interface_index = Keyword.get(opts, :interface_index, 0)
-
-    validate_timeout!(timeout)
-    validate_rr_class!(rr_class)
-    validate_non_neg_integer!(interface_index, :interface_index)
+    parsed_opts = validate_query_record!(name, rr_type, opts)
+    timeout = Keyword.fetch!(parsed_opts, :timeout)
+    rr_class = Keyword.fetch!(parsed_opts, :class)
+    interface_index = Keyword.fetch!(parsed_opts, :interface_index)
 
     Stream.resource(
       fn ->
@@ -481,32 +464,22 @@ defmodule Zeroconf.Stream do
     {name, type, class, rdata, interface_index}
   end
 
-  # ---------------------------------------------------------------------------
-  # Option validation helpers
-  # ---------------------------------------------------------------------------
-
-  defp validate_keyword_list!(opts) do
-    if Keyword.keyword?(opts), do: :ok, else: raise(Error.new(:invalid_option, {:opts, opts}))
+  defp validate_resolve_host!(hostname, opts) do
+    with :ok <- Options.validate_non_empty_binary(hostname, :hostname),
+         {:ok, parsed_opts} <- Options.parse_resolve_host_opts(opts) do
+      parsed_opts
+    else
+      {:error, %Error{} = err} -> raise err
+    end
   end
 
-  defp validate_non_empty_binary!(val, _key) when is_binary(val) and byte_size(val) > 0, do: :ok
-  defp validate_non_empty_binary!(val, key), do: raise(Error.new(:invalid_option, {key, val}))
-
-  defp validate_timeout!(:infinity), do: :ok
-  defp validate_timeout!(ms) when is_integer(ms) and ms >= 0 and ms <= @max_timeout, do: :ok
-  defp validate_timeout!(other), do: raise(Error.new(:invalid_option, {:timeout, other}))
-
-  defp validate_family!(f) when f in [:any, :inet, :inet6], do: :ok
-  defp validate_family!(other), do: raise(Error.new(:invalid_option, {:family, other}))
-
-  defp validate_non_neg_integer!(val, _key) when is_integer(val) and val >= 0, do: :ok
-  defp validate_non_neg_integer!(val, key), do: raise(Error.new(:invalid_option, {key, val}))
-
-  defp validate_rr_type!(t) when t in [:a, :aaaa, :txt, :ptr, :srv, :cname], do: :ok
-  defp validate_rr_type!(t) when is_integer(t) and t >= 0 and t <= @max_u16, do: :ok
-  defp validate_rr_type!(other), do: raise(Error.new(:invalid_option, {:type, other}))
-
-  defp validate_rr_class!(:in), do: :ok
-  defp validate_rr_class!(c) when is_integer(c) and c >= 0 and c <= @max_u16, do: :ok
-  defp validate_rr_class!(other), do: raise(Error.new(:invalid_option, {:class, other}))
+  defp validate_query_record!(name, rr_type, opts) do
+    with :ok <- Options.validate_non_empty_binary(name, :name),
+         :ok <- Options.validate_rr_type(rr_type),
+         {:ok, parsed_opts} <- Options.parse_query_record_opts(opts) do
+      parsed_opts
+    else
+      {:error, %Error{} = err} -> raise err
+    end
+  end
 end

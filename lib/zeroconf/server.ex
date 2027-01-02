@@ -21,12 +21,13 @@ defmodule Zeroconf.Server do
       Zeroconf.Service,
       Zeroconf.Record,
       Zeroconf.Codec,
+      Zeroconf.Options,
       Zeroconf.Machine,
       Zeroconf.Backend
     ],
     exports: :all
 
-  alias Zeroconf.{Backend, Error, Instance, Record, Service}
+  alias Zeroconf.{Backend, Error, Instance, Options, Record, Service}
   alias Zeroconf.Codec.{Rdata, Txt}
   alias Zeroconf.Machine.Registry
 
@@ -34,8 +35,6 @@ defmodule Zeroconf.Server do
   @default_pending_timeout 5_000
   @default_resolve_timeout 5_000
   @call_timeout_grace 1_000
-  @default_ttl 120
-  @max_u16 65_535
   @max_timeout 0xFFFF_FFFF
   @max_abandoned_pending 4_096
 
@@ -110,12 +109,12 @@ defmodule Zeroconf.Server do
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
-    case validate_keyword_list(opts) do
-      :ok ->
-        case get_opt(opts, :name, nil) do
-          nil -> GenServer.start_link(__MODULE__, opts)
-          name -> GenServer.start_link(__MODULE__, opts, name: name)
-        end
+    case Options.parse_start_link_opts(opts, true) do
+      {:ok, %{name: nil}} ->
+        GenServer.start_link(__MODULE__, opts)
+
+      {:ok, %{name: name}} ->
+        GenServer.start_link(__MODULE__, opts, name: name)
 
       {:error, err} ->
         {:error, err}
@@ -139,8 +138,7 @@ defmodule Zeroconf.Server do
   """
   @spec register_service(GenServer.server(), keyword(), timeout()) ::
           {:ok, reference(), Service.t()} | {:error, Backend.publish_error()}
-  def register_service(server, opts, call_timeout \\ @default_call_timeout)
-      when is_list(opts) do
+  def register_service(server, opts, call_timeout \\ @default_call_timeout) do
     call_with_pending_timeout(server, {:register_service, opts}, call_timeout)
   end
 
@@ -169,8 +167,7 @@ defmodule Zeroconf.Server do
         ip,
         opts \\ [],
         call_timeout \\ @default_call_timeout
-      )
-      when is_list(opts) do
+      ) do
     call_with_pending_timeout(server, {:register_alias, hostname, ip, opts}, call_timeout)
   end
 
@@ -184,8 +181,7 @@ defmodule Zeroconf.Server do
         %Record{} = record,
         opts \\ [],
         call_timeout \\ @default_call_timeout
-      )
-      when is_list(opts) do
+      ) do
     call_with_pending_timeout(server, {:register_record, record, opts}, call_timeout)
   end
 
@@ -200,8 +196,7 @@ defmodule Zeroconf.Server do
         rdata,
         opts \\ [],
         call_timeout \\ @default_call_timeout
-      )
-      when is_list(opts) do
+      ) do
     call_with_pending_timeout(server, {:update_record, ref, rdata, opts}, call_timeout)
   end
 
@@ -210,8 +205,7 @@ defmodule Zeroconf.Server do
   """
   @spec browse_services(GenServer.server(), String.t(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def browse_services(server, type, opts \\ [], call_timeout \\ @default_call_timeout)
-      when is_list(opts) do
+  def browse_services(server, type, opts \\ [], call_timeout \\ @default_call_timeout) do
     call_with_pending_timeout(server, {:browse_services, type, opts}, call_timeout)
   end
 
@@ -220,8 +214,7 @@ defmodule Zeroconf.Server do
   """
   @spec browse_service_types(GenServer.server(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def browse_service_types(server, opts \\ [], call_timeout \\ @default_call_timeout)
-      when is_list(opts) do
+  def browse_service_types(server, opts \\ [], call_timeout \\ @default_call_timeout) do
     call_with_pending_timeout(server, {:browse_service_types, opts}, call_timeout)
   end
 
@@ -230,8 +223,7 @@ defmodule Zeroconf.Server do
   """
   @spec browse_domains(GenServer.server(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def browse_domains(server, opts \\ [], call_timeout \\ @default_call_timeout)
-      when is_list(opts) do
+  def browse_domains(server, opts \\ [], call_timeout \\ @default_call_timeout) do
     call_with_pending_timeout(server, {:browse_domains, opts}, call_timeout)
   end
 
@@ -246,8 +238,7 @@ defmodule Zeroconf.Server do
         rr_type,
         opts \\ [],
         call_timeout \\ @default_call_timeout
-      )
-      when is_list(opts) do
+      ) do
     call_with_pending_timeout(server, {:watch_record, name, rr_type, opts}, call_timeout)
   end
 
@@ -260,8 +251,7 @@ defmodule Zeroconf.Server do
           deadline(),
           reference() | nil
         ) :: {:ok, reference()} | {:error, Error.t()}
-  def watch_record_until(server, name, rr_type, opts, deadline, call_token \\ nil)
-      when is_list(opts) do
+  def watch_record_until(server, name, rr_type, opts, deadline, call_token \\ nil) do
     call_with_tight_deadline(server, {:watch_record, name, rr_type, opts}, deadline, call_token)
   end
 
@@ -270,8 +260,7 @@ defmodule Zeroconf.Server do
   """
   @spec watch_host(GenServer.server(), String.t(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def watch_host(server, hostname, opts \\ [], call_timeout \\ @default_call_timeout)
-      when is_list(opts) do
+  def watch_host(server, hostname, opts \\ [], call_timeout \\ @default_call_timeout) do
     call_with_pending_timeout(server, {:watch_host, hostname, opts}, call_timeout)
   end
 
@@ -283,7 +272,7 @@ defmodule Zeroconf.Server do
           deadline(),
           reference() | nil
         ) :: {:ok, reference()} | {:error, Error.t()}
-  def watch_host_until(server, hostname, opts, deadline, call_token \\ nil) when is_list(opts) do
+  def watch_host_until(server, hostname, opts, deadline, call_token \\ nil) do
     call_with_tight_deadline(server, {:watch_host, hostname, opts}, deadline, call_token)
   end
 
@@ -304,8 +293,12 @@ defmodule Zeroconf.Server do
   """
   @spec resolve_service_meta(GenServer.server(), Instance.t(), keyword()) ::
           {:ok, Service.t()} | {:error, Error.t()}
-  def resolve_service_meta(server, %Instance{} = instance, opts \\ []) when is_list(opts) do
-    call_resolve_with_opts(server, {:resolve_service_meta, instance, opts}, opts)
+  def resolve_service_meta(server, %Instance{} = instance, opts \\ []) do
+    with :ok <- Options.validate_instance(instance),
+         {:ok, parsed_opts} <- Options.parse_resolve_service_opts(opts) do
+      timeout = get_opt(parsed_opts, :timeout, @default_resolve_timeout)
+      call_with_pending_timeout(server, {:resolve_service_meta, instance, opts}, timeout)
+    end
   end
 
   @doc """
@@ -313,8 +306,12 @@ defmodule Zeroconf.Server do
   """
   @spec resolve_address(GenServer.server(), :inet.ip_address(), keyword()) ::
           {:ok, String.t()} | {:error, Error.t()}
-  def resolve_address(server, ip, opts \\ []) when is_list(opts) do
-    call_resolve_with_opts(server, {:resolve_address, ip, opts}, opts)
+  def resolve_address(server, ip, opts \\ []) do
+    with {:ok, _type, _rdata} <- Rdata.encode_ip(ip),
+         {:ok, parsed_opts} <- Options.parse_resolve_address_opts(opts) do
+      timeout = get_opt(parsed_opts, :timeout, @default_resolve_timeout)
+      call_with_pending_timeout(server, {:resolve_address, ip, opts}, timeout)
+    end
   end
 
   @doc """
@@ -327,14 +324,6 @@ defmodule Zeroconf.Server do
           :ok | {:error, Error.t()}
   def reconfirm_record(server, %Record{} = record, call_timeout \\ @default_call_timeout) do
     call_with_pending_timeout(server, {:reconfirm_record, record}, call_timeout)
-  end
-
-  defp call_resolve_with_opts(server, request, opts) do
-    with :ok <- validate_keyword_list(opts),
-         timeout <- get_opt(opts, :timeout, @default_resolve_timeout),
-         :ok <- validate_timeout(timeout) do
-      call_with_pending_timeout(server, request, timeout)
-    end
   end
 
   defp call_with_pending_timeout(server, request, :infinity) do
@@ -448,24 +437,8 @@ defmodule Zeroconf.Server do
 
   @impl GenServer
   def init(opts) do
-    case validate_keyword_list(opts) do
-      :ok -> init_with_opts(opts)
-      {:error, err} -> {:stop, err}
-    end
-  end
-
-  defp init_with_opts(opts) do
-    backend = get_opt(opts, :backend, nil)
-    backend_opts = get_opt(opts, :backend_opts, [])
-
-    cond do
-      not is_atom(backend) or backend == nil ->
-        {:stop, Error.new(:invalid_option, {:backend, backend})}
-
-      validate_keyword_list(backend_opts) != :ok ->
-        {:stop, Error.new(:invalid_option, {:backend_opts, backend_opts})}
-
-      true ->
+    case Options.parse_start_link_opts(opts, true) do
+      {:ok, %{backend: backend, backend_opts: backend_opts}} ->
         Process.flag(:trap_exit, true)
 
         case backend.init(backend_opts) do
@@ -480,6 +453,9 @@ defmodule Zeroconf.Server do
           {:error, reason} ->
             {:stop, reason}
         end
+
+      {:error, err} ->
+        {:stop, err}
     end
   end
 
@@ -523,7 +499,7 @@ defmodule Zeroconf.Server do
   end
 
   def handle_call({:with_timeout, pending_timeout, request}, from, state) do
-    case validate_timeout(pending_timeout) do
+    case Options.validate_timeout(pending_timeout) do
       :ok ->
         handle_request(request, from, {relative_deadline(pending_timeout), false, nil}, state)
 
@@ -587,9 +563,8 @@ defmodule Zeroconf.Server do
          {caller_pid, _tag} = from,
          {deadline, _use_handoff?, _call_token} = call_ctx,
          state
-       )
-       when is_list(opts) do
-    with {:ok, owner, backend_opts} <- parse_register_service_opts(opts, caller_pid),
+       ) do
+    with {:ok, owner, backend_opts} <- Options.parse_register_service_opts(opts, caller_pid),
          :ok <- check_handle_admission(state, deadline, :register_service) do
       dispatch_service_registration(
         state,
@@ -610,8 +585,8 @@ defmodule Zeroconf.Server do
          {deadline, _use_handoff?, _call_token} = call_ctx,
          state
        ) do
-    with {:ok, %{backend_ref: backend_ref}} <- fetch_handle(state.registry, ref),
-         {:ok, _encoded} <- Txt.encode_entries(txt) do
+    with {:ok, _encoded} <- Txt.encode_entries(txt),
+         {:ok, %{backend_ref: backend_ref}} <- fetch_handle(state.registry, ref) do
       if deadline_expired?(deadline) do
         {:reply, {:error, Error.new(:timeout, :update_service_txt)}, state}
       else
@@ -634,11 +609,10 @@ defmodule Zeroconf.Server do
          {caller_pid, _tag} = from,
          {deadline, _use_handoff?, _call_token} = call_ctx,
          state
-       )
-       when is_list(opts) do
-    with :ok <- validate_non_empty_binary(hostname, :hostname),
+       ) do
+    with :ok <- Options.validate_non_empty_binary(hostname, :hostname),
          {:ok, _type, _rdata} <- Rdata.encode_ip(ip),
-         {:ok, owner, backend_opts} <- parse_register_alias_opts(opts, caller_pid),
+         {:ok, owner, backend_opts} <- Options.parse_register_alias_opts(opts, caller_pid),
          :ok <- check_handle_admission(state, deadline, :register_alias) do
       dispatch_tracked_handle(
         state,
@@ -664,10 +638,9 @@ defmodule Zeroconf.Server do
          {caller_pid, _tag} = from,
          {deadline, _use_handoff?, _call_token} = call_ctx,
          state
-       )
-       when is_list(opts) do
-    with :ok <- validate_record(record),
-         {:ok, owner, backend_opts} <- parse_register_record_opts(opts, caller_pid),
+       ) do
+    with :ok <- Options.validate_publish_record(record),
+         {:ok, owner, backend_opts} <- Options.parse_register_record_opts(opts, caller_pid),
          :ok <- check_handle_admission(state, deadline, :register_record) do
       dispatch_tracked_handle(
         state,
@@ -692,11 +665,10 @@ defmodule Zeroconf.Server do
          from,
          {deadline, _use_handoff?, _call_token} = call_ctx,
          state
-       )
-       when is_list(opts) do
-    with {:ok, %{backend_ref: backend_ref}} <- fetch_handle(state.registry, ref),
-         :ok <- validate_binary(rdata, :rdata),
-         {:ok, backend_opts} <- parse_update_record_opts(opts) do
+       ) do
+    with :ok <- Options.validate_rdata(rdata),
+         {:ok, backend_opts} <- Options.parse_update_record_opts(opts),
+         {:ok, %{backend_ref: backend_ref}} <- fetch_handle(state.registry, ref) do
       if deadline_expired?(deadline) do
         {:reply, {:error, Error.new(:timeout, :update_record)}, state}
       else
@@ -724,10 +696,9 @@ defmodule Zeroconf.Server do
          {caller_pid, _tag} = from,
          {deadline, _use_handoff?, _call_token} = call_ctx,
          state
-       )
-       when is_list(opts) do
-    with :ok <- validate_non_empty_binary(type, :type),
-         {:ok, owner, backend_opts} <- parse_browse_domain_if_opts(opts, caller_pid),
+       ) do
+    with :ok <- Options.validate_non_empty_binary(type, :type),
+         {:ok, owner, backend_opts} <- Options.parse_browse_services_opts(opts, caller_pid),
          :ok <- check_handle_admission(state, deadline, :browse_services) do
       dispatch_tracked_handle(
         state,
@@ -752,9 +723,8 @@ defmodule Zeroconf.Server do
          {caller_pid, _tag} = from,
          {deadline, _use_handoff?, _call_token} = call_ctx,
          state
-       )
-       when is_list(opts) do
-    with {:ok, owner, backend_opts} <- parse_browse_domain_if_opts(opts, caller_pid),
+       ) do
+    with {:ok, owner, backend_opts} <- Options.parse_browse_service_types_opts(opts, caller_pid),
          :ok <- check_handle_admission(state, deadline, :browse_service_types) do
       dispatch_tracked_handle(
         state,
@@ -778,9 +748,8 @@ defmodule Zeroconf.Server do
          {caller_pid, _tag} = from,
          {deadline, _use_handoff?, _call_token} = call_ctx,
          state
-       )
-       when is_list(opts) do
-    with {:ok, owner, backend_opts} <- parse_browse_domains_opts(opts, caller_pid),
+       ) do
+    with {:ok, owner, backend_opts} <- Options.parse_browse_domains_opts(opts, caller_pid),
          :ok <- check_handle_admission(state, deadline, :browse_domains) do
       dispatch_tracked_handle(
         state,
@@ -804,11 +773,10 @@ defmodule Zeroconf.Server do
          {caller_pid, _tag} = from,
          {deadline, _use_handoff?, _call_token} = call_ctx,
          state
-       )
-       when is_list(opts) do
-    with :ok <- validate_non_empty_binary(name, :name),
-         :ok <- validate_rr_type(rr_type),
-         {:ok, owner, backend_opts} <- parse_watch_record_opts(opts, caller_pid),
+       ) do
+    with :ok <- Options.validate_non_empty_binary(name, :name),
+         :ok <- Options.validate_rr_type(rr_type),
+         {:ok, owner, backend_opts} <- Options.parse_watch_record_opts(opts, caller_pid),
          :ok <- check_handle_admission(state, deadline, :watch_record) do
       dispatch_tracked_handle(
         state,
@@ -834,10 +802,9 @@ defmodule Zeroconf.Server do
          {caller_pid, _tag} = from,
          {deadline, _use_handoff?, _call_token} = call_ctx,
          state
-       )
-       when is_list(opts) do
-    with :ok <- validate_non_empty_binary(hostname, :hostname),
-         {:ok, owner, backend_opts} <- parse_watch_host_opts(opts, caller_pid),
+       ) do
+    with :ok <- Options.validate_non_empty_binary(hostname, :hostname),
+         {:ok, owner, backend_opts} <- Options.parse_watch_host_opts(opts, caller_pid),
          :ok <- check_handle_admission(state, deadline, :watch_host) do
       dispatch_tracked_handle(
         state,
@@ -862,10 +829,9 @@ defmodule Zeroconf.Server do
          from,
          {deadline, use_handoff?, call_token},
          state
-       )
-       when is_list(opts) do
-    with :ok <- validate_instance(instance),
-         {:ok, backend_opts} <- parse_resolve_service_opts(opts) do
+       ) do
+    with :ok <- Options.validate_instance(instance),
+         {:ok, backend_opts} <- Options.parse_resolve_service_opts(opts) do
       effective_deadline =
         resolve_effective_deadline(
           deadline,
@@ -898,10 +864,9 @@ defmodule Zeroconf.Server do
          from,
          {deadline, use_handoff?, call_token},
          state
-       )
-       when is_list(opts) do
+       ) do
     with {:ok, _type, _rdata} <- Rdata.encode_ip(ip),
-         {:ok, backend_opts} <- parse_resolve_address_opts(opts) do
+         {:ok, backend_opts} <- Options.parse_resolve_address_opts(opts) do
       effective_deadline =
         resolve_effective_deadline(
           deadline,
@@ -935,7 +900,7 @@ defmodule Zeroconf.Server do
          {deadline, _use_handoff?, _call_token} = call_ctx,
          state
        ) do
-    case validate_record(record) do
+    case Options.validate_reconfirm_record(record) do
       :ok ->
         if deadline_expired?(deadline) do
           {:reply, {:error, Error.new(:timeout, :reconfirm_record)}, state}
@@ -2136,250 +2101,7 @@ defmodule Zeroconf.Server do
     cancel_entries(rest, backend, next_backend_state)
   end
 
-  # ---------------------------------------------------------------------------
-  # Option parsing & validation (plain recursion; Lynx-friendly)
-  # ---------------------------------------------------------------------------
-
-  defp parse_register_service_opts(opts, caller_pid) do
-    with :ok <- validate_keyword_list(opts) do
-      parse_register_service_fields(opts, caller_pid)
-    end
-  end
-
-  defp parse_register_service_fields(opts, caller_pid) do
-    name = get_opt(opts, :name, nil)
-    type = get_opt(opts, :type, nil)
-    port = get_opt(opts, :port, nil)
-    txt = get_opt(opts, :txt, [])
-    subtypes = get_opt(opts, :subtypes, [])
-    domain = get_opt(opts, :domain, "local")
-    host = get_opt(opts, :host, nil)
-    interface_index = get_opt(opts, :interface_index, 0)
-    auto_rename = get_opt(opts, :auto_rename, false)
-    owner = get_opt(opts, :owner, caller_pid)
-
-    with :ok <- validate_non_empty_binary(name, :name),
-         :ok <- validate_non_empty_binary(type, :type),
-         :ok <- validate_port(port),
-         {:ok, _encoded} <- Txt.encode_entries(txt),
-         :ok <- validate_subtypes(subtypes),
-         :ok <- validate_binary(domain, :domain),
-         :ok <- validate_optional_binary(host, :host),
-         :ok <- validate_non_neg_integer(interface_index, :interface_index),
-         :ok <- validate_boolean(auto_rename, :auto_rename),
-         :ok <- validate_owner(owner) do
-      {:ok, owner,
-       [
-         name: name,
-         type: type,
-         port: port,
-         txt: txt,
-         subtypes: subtypes,
-         domain: domain,
-         host: host,
-         interface_index: interface_index,
-         auto_rename: auto_rename
-       ]}
-    end
-  end
-
-  defp parse_register_alias_opts(opts, caller_pid) do
-    with :ok <- validate_keyword_list(opts),
-         interface_index <- get_opt(opts, :interface_index, 0),
-         ttl <- get_opt(opts, :ttl, @default_ttl),
-         shared <- get_opt(opts, :shared, false),
-         owner <- get_opt(opts, :owner, caller_pid),
-         :ok <- validate_non_neg_integer(interface_index, :interface_index),
-         :ok <- validate_non_neg_integer(ttl, :ttl),
-         :ok <- validate_boolean(shared, :shared),
-         :ok <- validate_owner(owner) do
-      {:ok, owner, [interface_index: interface_index, ttl: ttl, shared: shared]}
-    end
-  end
-
-  defp parse_register_record_opts(opts, caller_pid) do
-    with :ok <- validate_keyword_list(opts),
-         shared <- get_opt(opts, :shared, false),
-         owner <- get_opt(opts, :owner, caller_pid),
-         :ok <- validate_boolean(shared, :shared),
-         :ok <- validate_owner(owner) do
-      {:ok, owner, [shared: shared]}
-    end
-  end
-
-  defp parse_update_record_opts(opts) do
-    with :ok <- validate_keyword_list(opts),
-         ttl <- get_opt(opts, :ttl, @default_ttl),
-         :ok <- validate_non_neg_integer(ttl, :ttl) do
-      {:ok, [ttl: ttl]}
-    end
-  end
-
-  defp parse_browse_domain_if_opts(opts, caller_pid) do
-    with :ok <- validate_keyword_list(opts),
-         domain <- get_opt(opts, :domain, "local"),
-         interface_index <- get_opt(opts, :interface_index, 0),
-         owner <- get_opt(opts, :owner, caller_pid),
-         :ok <- validate_binary(domain, :domain),
-         :ok <- validate_non_neg_integer(interface_index, :interface_index),
-         :ok <- validate_owner(owner) do
-      {:ok, owner, [domain: domain, interface_index: interface_index]}
-    end
-  end
-
-  defp parse_browse_domains_opts(opts, caller_pid) do
-    with :ok <- validate_keyword_list(opts),
-         domain_type <- get_opt(opts, :type, :browse),
-         interface_index <- get_opt(opts, :interface_index, 0),
-         owner <- get_opt(opts, :owner, caller_pid),
-         :ok <- validate_domain_browse_type(domain_type),
-         :ok <- validate_non_neg_integer(interface_index, :interface_index),
-         :ok <- validate_owner(owner) do
-      {:ok, owner, [type: domain_type, interface_index: interface_index]}
-    end
-  end
-
-  defp parse_watch_record_opts(opts, caller_pid) do
-    with :ok <- validate_keyword_list(opts),
-         rr_class <- get_opt(opts, :class, :in),
-         interface_index <- get_opt(opts, :interface_index, 0),
-         owner <- get_opt(opts, :owner, caller_pid),
-         :ok <- validate_rr_class(rr_class),
-         :ok <- validate_non_neg_integer(interface_index, :interface_index),
-         :ok <- validate_owner(owner) do
-      {:ok, owner, [class: rr_class, interface_index: interface_index]}
-    end
-  end
-
-  defp parse_watch_host_opts(opts, caller_pid) do
-    with :ok <- validate_keyword_list(opts),
-         family <- get_opt(opts, :family, :any),
-         interface_index <- get_opt(opts, :interface_index, 0),
-         owner <- get_opt(opts, :owner, caller_pid),
-         :ok <- validate_family(family),
-         :ok <- validate_non_neg_integer(interface_index, :interface_index),
-         :ok <- validate_owner(owner) do
-      {:ok, owner, [family: family, interface_index: interface_index]}
-    end
-  end
-
-  defp parse_resolve_service_opts(opts) do
-    with :ok <- validate_keyword_list(opts),
-         timeout <- get_opt(opts, :timeout, @default_resolve_timeout),
-         family <- get_opt(opts, :family, :any),
-         :ok <- validate_timeout(timeout),
-         :ok <- validate_family(family) do
-      {:ok, [timeout: timeout, family: family]}
-    end
-  end
-
-  defp parse_resolve_address_opts(opts) do
-    with :ok <- validate_keyword_list(opts),
-         timeout <- get_opt(opts, :timeout, @default_resolve_timeout),
-         interface_index <- get_opt(opts, :interface_index, 0),
-         :ok <- validate_timeout(timeout),
-         :ok <- validate_non_neg_integer(interface_index, :interface_index) do
-      {:ok, [timeout: timeout, interface_index: interface_index]}
-    end
-  end
-
-  defp validate_instance(%Instance{
-         name: name,
-         type: type,
-         domain: domain,
-         interface_index: interface_index
-       }) do
-    with :ok <- validate_non_empty_binary(name, :name),
-         :ok <- validate_non_empty_binary(type, :type),
-         :ok <- validate_binary(domain, :domain) do
-      validate_non_neg_integer(interface_index, :interface_index)
-    end
-  end
-
-  defp validate_keyword_list(opts), do: do_validate_keyword_list(opts, opts)
-
-  defp do_validate_keyword_list([], _orig), do: :ok
-
-  defp do_validate_keyword_list([{key, _val} | rest], orig) when is_atom(key) do
-    do_validate_keyword_list(rest, orig)
-  end
-
-  defp do_validate_keyword_list(_invalid, orig) do
-    {:error, Error.new(:invalid_option, {:opts, orig})}
-  end
-
-  defp validate_record(%Record{
-         name: name,
-         type: rr_type,
-         class: rr_class,
-         rdata: rdata,
-         ttl: ttl,
-         interface_index: interface_index
-       }) do
-    with :ok <- validate_non_empty_binary(name, :name),
-         :ok <- validate_rr_type(rr_type),
-         :ok <- validate_rr_class(rr_class),
-         :ok <- validate_binary(rdata, :rdata),
-         :ok <- validate_non_neg_integer(ttl, :ttl) do
-      validate_non_neg_integer(interface_index, :interface_index)
-    end
-  end
-
-  defp validate_non_empty_binary(val, _key) when is_binary(val) and byte_size(val) > 0, do: :ok
-  defp validate_non_empty_binary(val, key), do: {:error, Error.new(:invalid_option, {key, val})}
-
-  defp validate_binary(val, _key) when is_binary(val), do: :ok
-  defp validate_binary(val, key), do: {:error, Error.new(:invalid_option, {key, val})}
-
-  defp validate_optional_binary(nil, _key), do: :ok
-  defp validate_optional_binary(val, _key) when is_binary(val), do: :ok
-  defp validate_optional_binary(val, key), do: {:error, Error.new(:invalid_option, {key, val})}
-
-  defp validate_port(port) when is_integer(port) and port >= 0 and port <= @max_u16, do: :ok
-  defp validate_port(port), do: {:error, Error.new(:invalid_option, {:port, port})}
-
-  defp validate_non_neg_integer(val, _key) when is_integer(val) and val >= 0, do: :ok
-  defp validate_non_neg_integer(val, key), do: {:error, Error.new(:invalid_option, {key, val})}
-
-  defp validate_boolean(val, _key) when is_boolean(val), do: :ok
-  defp validate_boolean(val, key), do: {:error, Error.new(:invalid_option, {key, val})}
-
-  defp validate_owner(pid) when is_pid(pid), do: :ok
-  defp validate_owner(other), do: {:error, Error.new(:invalid_option, {:owner, other})}
-
-  defp validate_subtypes([]), do: :ok
-
-  defp validate_subtypes([subtype | rest]) when is_binary(subtype) and byte_size(subtype) > 0 do
-    validate_subtypes(rest)
-  end
-
-  defp validate_subtypes(other), do: {:error, Error.new(:invalid_option, {:subtypes, other})}
-
-  defp validate_domain_browse_type(:browse), do: :ok
-  defp validate_domain_browse_type(:register), do: :ok
-
-  defp validate_domain_browse_type(other),
-    do: {:error, Error.new(:invalid_option, {:type, other})}
-
-  defp validate_family(:any), do: :ok
-  defp validate_family(:inet), do: :ok
-  defp validate_family(:inet6), do: :ok
-  defp validate_family(other), do: {:error, Error.new(:invalid_option, {:family, other})}
-
-  defp validate_timeout(:infinity), do: :ok
-  defp validate_timeout(ms) when is_integer(ms) and ms >= 0 and ms <= @max_timeout, do: :ok
-  defp validate_timeout(other), do: {:error, Error.new(:invalid_option, {:timeout, other})}
-
-  defp validate_rr_type(t) when t in [:a, :aaaa, :txt, :ptr, :srv, :cname], do: :ok
-  defp validate_rr_type(t) when is_integer(t) and t >= 0 and t <= @max_u16, do: :ok
-  defp validate_rr_type(other), do: {:error, Error.new(:invalid_option, {:type, other})}
-
-  defp validate_rr_class(:in), do: :ok
-  defp validate_rr_class(c) when is_integer(c) and c >= 0 and c <= @max_u16, do: :ok
-  defp validate_rr_class(other), do: {:error, Error.new(:invalid_option, {:class, other})}
-
   defp get_opt([], _key, default), do: default
   defp get_opt([{key, val} | _rest], key, _default), do: val
   defp get_opt([_other | rest], key, default), do: get_opt(rest, key, default)
-  defp get_opt(_improper_tail, _key, default), do: default
 end

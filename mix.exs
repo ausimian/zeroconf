@@ -90,6 +90,7 @@ defmodule Zeroconf.MixProject do
         "Public API": [
           Zeroconf,
           Zeroconf.Stream,
+          Zeroconf.Options,
           Zeroconf.Error,
           Zeroconf.Instance,
           Zeroconf.Service,

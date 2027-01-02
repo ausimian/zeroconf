@@ -1343,4 +1343,104 @@ defmodule Zeroconf.StreamTest do
       assert_clean_server!(relay_server)
     end
   end
+
+  describe "strict option and portable range validation" do
+    test "resolve_service returns {:error, %Error{reason: :invalid_option}} on unknown or duplicate keys" do
+      server = start_server()
+      inst = %Instance{name: "Web", type: "_http._tcp"}
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :famly}}} =
+               ZStream.resolve_service(server, inst, famly: :inet)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :deadline}}} =
+               ZStream.resolve_service(server, inst, deadline: 100)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :timeout}}} =
+               ZStream.resolve_service(server, inst, timeout: 100, timeout: 200)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:interface_index, 0x1_0000_0000}}} =
+               ZStream.resolve_service(server, %{inst | interface_index: 0x1_0000_0000})
+
+      refute_receive {:mock_backend, {:resolve_service_meta, _, _}}
+    end
+
+    test "resolve_host and query_record raise %Error{reason: :invalid_option} on unknown keys, duplicates, and out-of-range values" do
+      server = start_server()
+
+      err =
+        assert_raise Error, fn ->
+          ZStream.resolve_host(server, "host.local", interfce_index: 4)
+        end
+
+      assert err.reason == :invalid_option
+      assert err.detail == {:unknown_option, :interfce_index}
+
+      err =
+        assert_raise Error, fn ->
+          ZStream.resolve_host(server, "host.local", timeout: 100, timeout: 200)
+        end
+
+      assert err.reason == :invalid_option
+      assert err.detail == {:duplicate_option, :timeout}
+
+      err =
+        assert_raise Error, fn ->
+          ZStream.resolve_host(server, "host.local", interface_index: 0x1_0000_0000)
+        end
+
+      assert err.reason == :invalid_option
+      assert err.detail == {:interface_index, 0x1_0000_0000}
+
+      err =
+        assert_raise Error, fn ->
+          ZStream.query_record(server, "host.local", :txt, clas: :in)
+        end
+
+      assert err.reason == :invalid_option
+      assert err.detail == {:unknown_option, :clas}
+
+      err =
+        assert_raise Error, fn ->
+          ZStream.query_record(server, "host.local", :txt, deadline: 100)
+        end
+
+      assert err.reason == :invalid_option
+      assert err.detail == {:unknown_option, :deadline}
+
+      err =
+        assert_raise Error, fn ->
+          ZStream.query_record(server, "host.local", :txt, class: :in, class: :in)
+        end
+
+      assert err.reason == :invalid_option
+      assert err.detail == {:duplicate_option, :class}
+
+      err =
+        assert_raise Error, fn ->
+          ZStream.query_record(server, "host.local", 0)
+        end
+
+      assert err.reason == :invalid_option
+      assert err.detail == {:type, 0}
+
+      err =
+        assert_raise Error, fn ->
+          ZStream.query_record(server, "host.local", :txt, class: 0)
+        end
+
+      assert err.reason == :invalid_option
+      assert err.detail == {:class, 0}
+
+      err =
+        assert_raise Error, fn ->
+          ZStream.query_record(server, "host.local", :txt, interface_index: 0x1_0000_0000)
+        end
+
+      assert err.reason == :invalid_option
+      assert err.detail == {:interface_index, 0x1_0000_0000}
+
+      refute_receive {:mock_backend, {:watch_host, _, _}}
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
+    end
+  end
 end

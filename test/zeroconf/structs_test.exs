@@ -90,5 +90,34 @@ defmodule Zeroconf.StructsTest do
         struct!(Record, %{name: "myalias.local", type: :a})
       end
     end
+
+    test "supports nil TTL for unknown observed TTL and maps RR type/class codes" do
+      observed = %Record{name: "myalias.local", type: :txt, rdata: <<0>>, ttl: nil}
+      assert observed.ttl == nil
+
+      for {atom, code} <- [a: 1, cname: 5, ptr: 12, txt: 16, aaaa: 28, srv: 33] do
+        assert {:ok, ^code} = Record.rr_type_to_code(atom)
+        assert {:ok, ^atom} = Record.code_to_rr_type(code)
+      end
+
+      assert {:ok, 65_535} = Record.rr_type_to_code(65_535)
+      assert {:ok, 99} = Record.code_to_rr_type(99)
+      assert :error = Record.rr_type_to_code(0)
+      assert :error = Record.rr_type_to_code(65_536)
+      assert :error = Record.rr_type_to_code(:bogus)
+      assert :error = Record.code_to_rr_type(0)
+      assert :error = Record.code_to_rr_type(65_536)
+
+      assert {:ok, 1} = Record.rr_class_to_code(:in)
+      assert {:ok, :in} = Record.code_to_rr_class(1)
+      assert {:ok, 3} = Record.rr_class_to_code(3)
+      assert {:ok, 3} = Record.code_to_rr_class(3)
+      assert {:ok, 65_535} = Record.rr_class_to_code(65_535)
+      assert :error = Record.rr_class_to_code(0)
+      assert :error = Record.rr_class_to_code(65_536)
+      assert :error = Record.rr_class_to_code(:ch)
+      assert :error = Record.code_to_rr_class(0)
+      assert :error = Record.code_to_rr_class(65_536)
+    end
   end
 end

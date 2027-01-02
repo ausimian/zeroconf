@@ -10,6 +10,7 @@ defmodule Zeroconf.Test do
       Zeroconf.Service,
       Zeroconf.Record,
       Zeroconf.Codec,
+      Zeroconf.Options,
       Zeroconf.Machine,
       Zeroconf.Backend,
       Zeroconf.Server

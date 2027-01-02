@@ -29,6 +29,7 @@ defmodule Zeroconf.Test.LayerDependencies do
     Zeroconf.Service => 1,
     Zeroconf.Record => 1,
     Zeroconf.Codec => 2,
+    Zeroconf.Options => 3,
     Zeroconf.Machine => 3,
     Zeroconf.Backend => 4,
     Zeroconf.Server => 5,
