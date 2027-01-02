@@ -267,6 +267,33 @@ defmodule Zeroconf.ServerTest do
       refute_receive {:mock_backend, {:register_service, _}}
     end
 
+    test "rejects oversized timeout and invalid opts immediately even while server is suspended" do
+      server = start_server()
+      inst = %Instance{name: "Web", type: "_http._tcp"}
+      :sys.suspend(server)
+
+      t0 = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, 5_000_000_000}}} =
+               Server.resolve_service_meta(server, inst, timeout: 5_000_000_000)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, 5_000_000_000}}} =
+               Server.resolve_address(server, {192, 168, 1, 1}, timeout: 5_000_000_000)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:opts, _}}} =
+               Server.resolve_service_meta(server, inst, [{:timeout, 100} | :tail])
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:opts, _}}} =
+               Server.resolve_address(server, {192, 168, 1, 1}, [{:timeout, 100} | :tail])
+
+      assert System.monotonic_time(:millisecond) - t0 < 200
+
+      :sys.resume(server)
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:resolve_service_meta, _, _}}
+      refute_receive {:mock_backend, {:resolve_address, _, _}}
+    end
+
     test "registers and validates aliases and raw records" do
       server = start_server(collide_hosts: ["taken.local"], collide_records: ["taken.local"])
 

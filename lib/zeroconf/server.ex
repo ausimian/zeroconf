@@ -328,17 +328,10 @@ defmodule Zeroconf.Server do
   end
 
   defp call_resolve_with_opts(server, request, opts) do
-    case validate_keyword_list(opts) do
-      :ok ->
-        timeout = get_opt(opts, :timeout, @default_resolve_timeout)
-
-        case validate_timeout(timeout) do
-          :ok -> call_with_pending_timeout(server, request, timeout)
-          {:error, _err} -> GenServer.call(server, request, @default_call_timeout)
-        end
-
-      {:error, _err} ->
-        GenServer.call(server, request, @default_call_timeout)
+    with :ok <- validate_keyword_list(opts),
+         timeout <- get_opt(opts, :timeout, @default_resolve_timeout),
+         :ok <- validate_timeout(timeout) do
+      call_with_pending_timeout(server, request, timeout)
     end
   end
 
