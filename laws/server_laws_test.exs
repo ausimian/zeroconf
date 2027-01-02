@@ -14,7 +14,9 @@ defmodule Zeroconf.ServerLawBackend do
        next_token: 1,
        active: [],
        cancelled: [],
+       retired: [],
        cancel_count: 0,
+       retired_count: 0,
        double_cancel?: false,
        pending_active: [],
        pending_completed: [],
@@ -154,6 +156,21 @@ defmodule Zeroconf.ServerLawBackend do
     {:ok, [{:event, id, payload}], state}
   end
 
+  def handle_info({:fake_terminal_event, id, payload}, state) do
+    if mem?(state.active, id) do
+      next_state = %{
+        state
+        | active: remove(state.active, id),
+          retired: [id | state.retired],
+          retired_count: state.retired_count + 1
+      }
+
+      {:ok, [{:terminal_event, id, payload}], next_state}
+    else
+      {:ok, [{:terminal_event, id, payload}], state}
+    end
+  end
+
   def handle_info({:fake_pending_handle, token, handle}, state) do
     cond do
       mem?(state.pending_active, token) ->
@@ -201,6 +218,11 @@ defmodule Zeroconf.ServerLawBackend do
 
   def emit(server, id, payload) do
     Kernel.send(server, {:fake_backend_event, id, payload})
+    :ok
+  end
+
+  def emit_terminal(server, id, payload) do
+    Kernel.send(server, {:fake_terminal_event, id, payload})
     :ok
   end
 
@@ -744,6 +766,140 @@ defmodule Zeroconf.ServerLawPendingDriver do
   end
 end
 
+defmodule Zeroconf.ServerLawTerminalOwnerClient do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Zeroconf.{Error, Instance, Server}
+
+  @impl Lynx.Client
+  def init(%{server: server}, _arg) do
+    {:ok, r1} = Server.browse_services(server, "_http._tcp", [], :infinity)
+    {:ok, r2} = Server.browse_services(server, "_ssh._tcp", [], :infinity)
+
+    %{
+      server: server,
+      r1: r1,
+      r2: r2,
+      done_refs: []
+    }
+  end
+
+  @impl Lynx.Client
+  def turn(state) do
+    done_refs = drain_messages(state.r1, state.r2, state.done_refs)
+    state = %{state | done_refs: done_refs}
+
+    choices do
+      :cancel_r1 when state.r1 != nil ->
+        case Server.cancel(state.server, state.r1, :infinity) do
+          :ok -> :ok
+          {:error, :not_found} -> :ok
+        end
+
+        done_after = drain_messages(state.r1, state.r2, state.done_refs)
+        {:error, :not_found} = Server.cancel(state.server, state.r1, :infinity)
+        {:ok, %{state | r1: nil, done_refs: add_unique(done_after, state.r1)}}
+
+      :cancel_r2 when state.r2 != nil ->
+        case Server.cancel(state.server, state.r2, :infinity) do
+          :ok -> :ok
+          {:error, :not_found} -> :ok
+        end
+
+        done_after = drain_messages(state.r1, state.r2, state.done_refs)
+        {:error, :not_found} = Server.cancel(state.server, state.r2, :infinity)
+        {:ok, %{state | r2: nil, done_refs: add_unique(done_after, state.r2)}}
+
+      :crash ->
+        {:stop, :crashed, state}
+
+      :exit_normal ->
+        {:error, :not_found} = Server.cancel(state.server, :barrier, :infinity)
+        _ = drain_messages(state.r1, state.r2, state.done_refs)
+        {:stop, :normal, state}
+    end
+  end
+
+  defp drain_messages(r1, r2, done_refs) do
+    receive do
+      {:zeroconf, ref, {:error, %Error{detail: :terminal}}} ->
+        if mem?(done_refs, ref) do
+          :erlang.error({:duplicate_or_post_terminal_delivery, ref})
+        else
+          drain_messages(r1, r2, [ref | done_refs])
+        end
+
+      {:zeroconf, ref, {:error, %Error{detail: :recoverable}}} when ref === r1 or ref === r2 ->
+        if mem?(done_refs, ref) do
+          :erlang.error({:post_terminal_delivery, ref, :recoverable})
+        else
+          drain_messages(r1, r2, done_refs)
+        end
+
+      {:zeroconf, ref, {:service_added, %Instance{}}} when ref === r1 or ref === r2 ->
+        if mem?(done_refs, ref) do
+          :erlang.error({:post_terminal_delivery, ref, :service_added})
+        else
+          drain_messages(r1, r2, done_refs)
+        end
+
+      {:zeroconf, ref, payload} ->
+        :erlang.error({:unexpected_zeroconf_event, ref, payload})
+    after
+      0 -> done_refs
+    end
+  end
+
+  defp add_unique(list, item) do
+    if mem?(list, item), do: list, else: [item | list]
+  end
+
+  defp mem?([], _target), do: false
+  defp mem?([head | _rest], target) when head === target, do: true
+  defp mem?([_head | rest], target), do: mem?(rest, target)
+end
+
+defmodule Zeroconf.ServerLawTerminalDriver do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Zeroconf.{Error, Instance, ServerLawBackend}
+
+  @inst %Instance{name: "Late", type: "_http._tcp", domain: "local", interface_index: 0}
+  @term_err %Error{reason: :collision, detail: :terminal}
+  @recov_err %Error{reason: :daemon_error, detail: :recoverable}
+
+  @impl Lynx.Client
+  def init(%{server: server}, _arg) do
+    %{server: server, step: 0}
+  end
+
+  @impl Lynx.Client
+  def turn(%{server: server, step: step} = state) do
+    choices do
+      :terminal_1_twice when step < 2 ->
+        :ok = ServerLawBackend.emit_terminal(server, 1, {:error, @term_err})
+        :ok = ServerLawBackend.emit_terminal(server, 1, {:error, @term_err})
+        :ok = ServerLawBackend.emit(server, 1, {:service_added, @inst})
+        {:ok, %{state | step: step + 1}}
+
+      :recoverable_2 when step < 2 ->
+        :ok = ServerLawBackend.emit(server, 2, {:error, @recov_err})
+        {:ok, %{state | step: step + 1}}
+
+      :terminal_2 when step < 2 ->
+        :ok = ServerLawBackend.emit_terminal(server, 2, {:error, @term_err})
+        {:ok, %{state | step: step + 1}}
+
+      :done ->
+        {:stop, :normal, state}
+    end
+  end
+end
+
 defmodule Zeroconf.ServerLawsTest do
   use ExUnit.Case, async: false
   use Lynx.Case
@@ -760,7 +916,9 @@ defmodule Zeroconf.ServerLawsTest do
     ServerLawPendingClient,
     ServerLawPendingDriver,
     ServerLawReachClient,
-    ServerLawSharedOwnerClient
+    ServerLawSharedOwnerClient,
+    ServerLawTerminalDriver,
+    ServerLawTerminalOwnerClient
   }
 
   alias Zeroconf.Machine.Registry
@@ -781,7 +939,7 @@ defmodule Zeroconf.ServerLawsTest do
       map_size(state.pending) == list_length(state.pending_order, 0) and
       map_size(state.provisional_handoffs) == map_size(state.provisional_monitors) and
       map_size(reg.refs) == list_length(bs.active, 0) and
-      bs.cancel_count <= history.registered
+      bs.cancel_count + bs.retired_count <= history.registered
   end
 
   @doc false
@@ -821,7 +979,7 @@ defmodule Zeroconf.ServerLawsTest do
           not bs.double_cancel? and
           not bs.double_pending_cancel? and
           not history.bad_reply? and
-          bs.cancel_count == history.registered
+          bs.cancel_count + bs.retired_count == history.registered
 
       _other ->
         false
@@ -1076,6 +1234,32 @@ defmodule Zeroconf.ServerLawsTest do
         server: pending_invariant?(state, history)
       ],
       ensures: pending_settled_cleanly?(servers.server),
+      trust: :native,
+      proof: ~LEAN"""
+      zeroconf_server_check
+      """
+
+    # Terminal backend events vs recoverable errors, explicit cancel, and owner
+    # crash races under a shared owner holding 2 handles. Proves:
+    #   - terminal events deliver at most once and drop duplicate/late events
+    #   - terminal retirement removes ref and releases owner monitor only when
+    #     the last handle retires (retaining it while live handles remain)
+    #   - backend.cancel/2 is never invoked for terminally retired handles
+    #   - recoverable {:event, handle, {:error, _}} leaves handles live
+    server_law server_terminal_event_retirement_and_owner_monitor_cleanup,
+      servers: [
+        server: {Server, @server_opts}
+      ],
+      clients: [
+        owner: {ServerLawTerminalOwnerClient, nil},
+        driver: {ServerLawTerminalDriver, nil}
+      ],
+      bound: [turns: 3, instances: 1],
+      history: {ServerLawCollector, nil},
+      invariants: [
+        server: server_invariant?(state, history)
+      ],
+      ensures: settled_cleanly?(servers.server),
       trust: :native,
       proof: ~LEAN"""
       zeroconf_server_check

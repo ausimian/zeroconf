@@ -289,6 +289,11 @@ defmodule Zeroconf.Test.MockBackend do
     {:ok, [{:event, handle, payload}], state}
   end
 
+  def handle_info({:mock_terminal_event, handle, payload}, state) do
+    next_state = %{state | active: MapSet.delete(state.active, handle)}
+    {:ok, [{:terminal_event, handle, payload}], next_state}
+  end
+
   def handle_info({:mock_pending_reply, token, result}, state) do
     {:ok, [{:pending_reply, token, result}], state}
   end
@@ -400,6 +405,9 @@ defmodule Zeroconf.Test.MockBackend do
         Enum.each(events, fn
           {:delay, ms, payload} ->
             Process.send_after(self(), {:mock_event, id, payload}, ms)
+
+          {:terminal, payload} ->
+            send(self(), {:mock_terminal_event, id, payload})
 
           payload ->
             send(self(), {:mock_event, id, payload})

@@ -34,6 +34,8 @@ roots = [
   "Elixir.Zeroconf.ServerLawEventDriver",
   "Elixir.Zeroconf.ServerLawPendingClient",
   "Elixir.Zeroconf.ServerLawPendingDriver",
+  "Elixir.Zeroconf.ServerLawTerminalOwnerClient",
+  "Elixir.Zeroconf.ServerLawTerminalDriver",
   "Elixir.Zeroconf.ServerLawsTest",
 ]
 

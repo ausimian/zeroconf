@@ -65,6 +65,7 @@ defmodule Zeroconf.Server do
 
   @type provisional_handoff :: %{
           ref: reference(),
+          owner: pid(),
           mon_ref: reference(),
           buffered_events: [Backend.event()]
         }
@@ -125,7 +126,8 @@ defmodule Zeroconf.Server do
   Cancels any registration, browser, or watcher identified by `ref`.
 
   Returns `:ok` on the first cancellation and `{:error, :not_found}` for
-  unknown or already-cancelled refs without mutating server state.
+  unknown, already-cancelled, or terminally retired refs without mutating
+  server state.
   """
   @spec cancel(GenServer.server(), reference(), timeout()) :: :ok | {:error, :not_found}
   def cancel(server, ref, call_timeout \\ @default_call_timeout) do
@@ -540,9 +542,10 @@ defmodule Zeroconf.Server do
       :error ->
         {:noreply, state}
 
-      {%{ref: ref, mon_ref: mon_ref, buffered_events: buffered_events}, next_handoffs} ->
+      {%{ref: ref, owner: owner, mon_ref: mon_ref, buffered_events: buffered_events},
+       next_handoffs} ->
         Process.demonitor(mon_ref, [:flush])
-        flush_buffered_events(state.registry, ref, buffered_events)
+        send_buffered_events(owner, ref, reverse_list(buffered_events, []))
 
         {:noreply,
          %{
@@ -1185,13 +1188,25 @@ defmodule Zeroconf.Server do
     cond do
       not alive_local?(caller_pid) ->
         next_bs =
-          cancel_untracked_handle(backend_ref, state.registry, state.backend, state.backend_state)
+          cancel_untracked_handle(
+            backend_ref,
+            state.registry,
+            state.backend,
+            state.backend_state,
+            %{}
+          )
 
         {:noreply, %{state | backend_state: next_bs}}
 
       deadline_expired?(deadline) ->
         next_bs =
-          cancel_untracked_handle(backend_ref, state.registry, state.backend, state.backend_state)
+          cancel_untracked_handle(
+            backend_ref,
+            state.registry,
+            state.backend,
+            state.backend_state,
+            %{}
+          )
 
         {:reply, {:error, Error.new(:timeout, op)}, %{state | backend_state: next_bs}}
 
@@ -1216,7 +1231,7 @@ defmodule Zeroconf.Server do
           caller_mon = Process.monitor(caller_pid)
 
           {handoff_token, handoff_state} =
-            register_provisional_handoff(tracked_state, ref, caller_mon, call_token)
+            register_provisional_handoff(tracked_state, ref, owner, caller_mon, call_token)
 
           {:reply, {:zeroconf_handoff, handoff_token, public_reply}, handoff_state}
         else
@@ -1406,7 +1421,29 @@ defmodule Zeroconf.Server do
 
   defp process_backend_events([], state), do: state
 
-  defp process_backend_events([{:event, backend_ref, payload} | rest], state) do
+  defp process_backend_events(events, state) do
+    batch_retired = collect_batch_terminal_handles(events, %{})
+    do_process_backend_events(events, batch_retired, %{}, state)
+  end
+
+  defp collect_batch_terminal_handles([], acc), do: acc
+
+  defp collect_batch_terminal_handles([{:terminal_event, backend_ref, _payload} | rest], acc) do
+    collect_batch_terminal_handles(rest, Map.put(acc, backend_ref, true))
+  end
+
+  defp collect_batch_terminal_handles([_other | rest], acc) do
+    collect_batch_terminal_handles(rest, acc)
+  end
+
+  defp do_process_backend_events([], _batch_retired, _deferred_terminals, state), do: state
+
+  defp do_process_backend_events(
+         [{:event, backend_ref, payload} | rest],
+         batch_retired,
+         deferred_terminals,
+         state
+       ) do
     next_state =
       case Registry.lookup_by_backend_ref(state.registry, backend_ref) do
         {:ok, %{ref: ref, owner: owner}} ->
@@ -1416,27 +1453,73 @@ defmodule Zeroconf.Server do
           state
       end
 
-    process_backend_events(rest, next_state)
+    do_process_backend_events(rest, batch_retired, deferred_terminals, next_state)
   end
 
-  defp process_backend_events([{:pending_reply, token, result} | rest], state) do
-    next_state = complete_pending(state, token, result)
-    process_backend_events(rest, next_state)
+  defp do_process_backend_events(
+         [{:terminal_event, backend_ref, payload} | rest],
+         batch_retired,
+         deferred_terminals,
+         state
+       ) do
+    case Registry.lookup_by_backend_ref(state.registry, backend_ref) do
+      {:ok, %{ref: ref, owner: owner}} ->
+        next_state = retire_terminal_handle(state, ref, owner, payload)
+        do_process_backend_events(rest, batch_retired, deferred_terminals, next_state)
+
+      :error ->
+        next_deferred =
+          if Map.has_key?(deferred_terminals, backend_ref) do
+            deferred_terminals
+          else
+            Map.put(deferred_terminals, backend_ref, payload)
+          end
+
+        do_process_backend_events(rest, batch_retired, next_deferred, state)
+    end
   end
 
-  defp process_backend_events([{:pending_retired, token} | rest], state) do
+  defp do_process_backend_events(
+         [{:pending_reply, token, result} | rest],
+         batch_retired,
+         deferred_terminals,
+         state
+       ) do
+    next_state = complete_pending(state, token, result, batch_retired, deferred_terminals)
+    next_deferred = drop_deferred_for_reply(deferred_terminals, result)
+    do_process_backend_events(rest, batch_retired, next_deferred, next_state)
+  end
+
+  defp do_process_backend_events(
+         [{:pending_retired, token} | rest],
+         batch_retired,
+         deferred_terminals,
+         state
+       ) do
     next_state = %{state | abandoned_pending: Map.delete(state.abandoned_pending, token)}
-    process_backend_events(rest, next_state)
+    do_process_backend_events(rest, batch_retired, deferred_terminals, next_state)
   end
 
-  defp process_backend_events([_other | rest], state) do
-    process_backend_events(rest, state)
+  defp do_process_backend_events([_other | rest], batch_retired, deferred_terminals, state) do
+    do_process_backend_events(rest, batch_retired, deferred_terminals, state)
   end
 
-  defp complete_pending(state, token, result) do
+  defp drop_deferred_for_reply(deferred_terminals, _result)
+       when map_size(deferred_terminals) == 0,
+       do: deferred_terminals
+
+  defp drop_deferred_for_reply(deferred_terminals, {:handle, backend_ref}),
+    do: Map.delete(deferred_terminals, backend_ref)
+
+  defp drop_deferred_for_reply(deferred_terminals, {:service_registered, backend_ref, _svc}),
+    do: Map.delete(deferred_terminals, backend_ref)
+
+  defp drop_deferred_for_reply(deferred_terminals, _other), do: deferred_terminals
+
+  defp complete_pending(state, token, result, batch_retired, deferred_terminals) do
     case take_pending(state, token) do
       :error ->
-        handle_abandoned_late_reply(state, token, result)
+        handle_abandoned_late_reply(state, token, result, batch_retired)
 
       {:ok, entry, next_state} ->
         cancel_timer_safe(entry.timer_ref)
@@ -1451,7 +1534,8 @@ defmodule Zeroconf.Server do
                 result,
                 next_state.registry,
                 next_state.backend,
-                next_state.backend_state
+                next_state.backend_state,
+                batch_retired
               )
 
             %{next_state | backend_state: next_bs}
@@ -1464,25 +1548,34 @@ defmodule Zeroconf.Server do
                 result,
                 next_state.registry,
                 next_state.backend,
-                next_state.backend_state
+                next_state.backend_state,
+                batch_retired
               )
 
             GenServer.reply(entry.from, {:error, Error.new(:timeout, entry.op)})
             %{next_state | backend_state: next_bs}
 
           true ->
-            deliver_pending_reply(next_state, entry, result)
+            deliver_pending_reply(next_state, entry, result, batch_retired, deferred_terminals)
         end
     end
   end
 
-  defp handle_abandoned_late_reply(state, token, result) do
+  defp handle_abandoned_late_reply(state, token, result, batch_retired) do
     case :maps.take(token, state.abandoned_pending) do
       :error ->
         state
 
       {true, next_abandoned} ->
-        next_bs = cancel_late_handle(result, state.registry, state.backend, state.backend_state)
+        next_bs =
+          cancel_late_handle(
+            result,
+            state.registry,
+            state.backend,
+            state.backend_state,
+            batch_retired
+          )
+
         %{state | abandoned_pending: next_abandoned, backend_state: next_bs}
     end
   end
@@ -1490,23 +1583,45 @@ defmodule Zeroconf.Server do
   defp deliver_pending_reply(
          state,
          %{kind: {:register_service, owner}} = entry,
-         {:service_registered, backend_ref, %Service{} = service}
+         {:service_registered, backend_ref, %Service{} = service},
+         batch_retired,
+         deferred_terminals
        ) do
-    deliver_pending_handle(state, entry, owner, backend_ref, fn ref -> {:ok, ref, service} end)
+    deliver_pending_handle(
+      state,
+      entry,
+      owner,
+      backend_ref,
+      batch_retired,
+      deferred_terminals,
+      fn ref -> {:ok, ref, service} end
+    )
   end
 
   defp deliver_pending_reply(
          state,
          %{kind: {:tracked_handle, owner}} = entry,
-         {:handle, backend_ref}
+         {:handle, backend_ref},
+         batch_retired,
+         deferred_terminals
        ) do
-    deliver_pending_handle(state, entry, owner, backend_ref, fn ref -> {:ok, ref} end)
+    deliver_pending_handle(
+      state,
+      entry,
+      owner,
+      backend_ref,
+      batch_retired,
+      deferred_terminals,
+      fn ref -> {:ok, ref} end
+    )
   end
 
   defp deliver_pending_reply(
          state,
          %{kind: {:value, :resolve_service}, from: from, mon_ref: mon_ref},
-         {:value, %Service{} = service}
+         {:value, %Service{} = service},
+         _batch_retired,
+         _deferred_terminals
        ) do
     Process.demonitor(mon_ref, [:flush])
     GenServer.reply(from, {:ok, service})
@@ -1516,7 +1631,9 @@ defmodule Zeroconf.Server do
   defp deliver_pending_reply(
          state,
          %{kind: {:value, :resolve_address}, from: from, mon_ref: mon_ref},
-         {:value, hostname}
+         {:value, hostname},
+         _batch_retired,
+         _deferred_terminals
        )
        when is_binary(hostname) do
     Process.demonitor(mon_ref, [:flush])
@@ -1524,21 +1641,47 @@ defmodule Zeroconf.Server do
     state
   end
 
-  defp deliver_pending_reply(state, %{kind: :ok, from: from, mon_ref: mon_ref}, :ok) do
+  defp deliver_pending_reply(
+         state,
+         %{kind: :ok, from: from, mon_ref: mon_ref},
+         :ok,
+         _batch_retired,
+         _deferred_terminals
+       ) do
     Process.demonitor(mon_ref, [:flush])
     GenServer.reply(from, :ok)
     state
   end
 
-  defp deliver_pending_reply(state, %{from: from, mon_ref: mon_ref}, {:error, reason}) do
+  defp deliver_pending_reply(
+         state,
+         %{from: from, mon_ref: mon_ref},
+         {:error, reason},
+         _batch_retired,
+         _deferred_terminals
+       ) do
     Process.demonitor(mon_ref, [:flush])
     GenServer.reply(from, {:error, reason})
     state
   end
 
-  defp deliver_pending_reply(state, %{from: from, mon_ref: mon_ref}, unexpected) do
+  defp deliver_pending_reply(
+         state,
+         %{from: from, mon_ref: mon_ref},
+         unexpected,
+         batch_retired,
+         _deferred_terminals
+       ) do
     Process.demonitor(mon_ref, [:flush])
-    next_bs = cancel_late_handle(unexpected, state.registry, state.backend, state.backend_state)
+
+    next_bs =
+      cancel_late_handle(
+        unexpected,
+        state.registry,
+        state.backend,
+        state.backend_state,
+        batch_retired
+      )
 
     GenServer.reply(
       from,
@@ -1553,15 +1696,23 @@ defmodule Zeroconf.Server do
          %{from: from, mon_ref: caller_mon} = entry,
          owner,
          backend_ref,
+         batch_retired,
+         deferred_terminals,
          reply_fn
        ) do
     if alive_local?(owner) do
-      finish_pending_handle(state, entry, owner, backend_ref, reply_fn)
+      finish_pending_handle(state, entry, owner, backend_ref, deferred_terminals, reply_fn)
     else
       Process.demonitor(caller_mon, [:flush])
 
       next_bs =
-        cancel_untracked_handle(backend_ref, state.registry, state.backend, state.backend_state)
+        cancel_untracked_handle(
+          backend_ref,
+          state.registry,
+          state.backend,
+          state.backend_state,
+          batch_retired
+        )
 
       GenServer.reply(from, {:error, Error.new(:invalid_state, :owner_down)})
       %{state | backend_state: next_bs}
@@ -1573,11 +1724,18 @@ defmodule Zeroconf.Server do
          %{from: from, mon_ref: caller_mon} = entry,
          owner,
          backend_ref,
+         deferred_terminals,
          reply_fn
        ) do
     case track_handle(state, backend_ref, owner) do
       {:ok, ref, tracked_state} ->
-        reply_pending_tracked_handle(tracked_state, entry, owner, ref, reply_fn.(ref))
+        replied_state =
+          reply_pending_tracked_handle(tracked_state, entry, owner, ref, reply_fn.(ref))
+
+        case Map.fetch(deferred_terminals, backend_ref) do
+          {:ok, payload} -> retire_terminal_handle(replied_state, ref, owner, payload)
+          :error -> replied_state
+        end
 
       {:error, err, unchanged_state} ->
         Process.demonitor(caller_mon, [:flush])
@@ -1600,7 +1758,7 @@ defmodule Zeroconf.Server do
        )
        when caller_pid !== owner or call_token != nil do
     {handoff_token, handoff_state} =
-      register_provisional_handoff(tracked_state, ref, caller_mon, call_token)
+      register_provisional_handoff(tracked_state, ref, owner, caller_mon, call_token)
 
     GenServer.reply(from, {:zeroconf_handoff, handoff_token, public_reply})
     handoff_state
@@ -1618,9 +1776,9 @@ defmodule Zeroconf.Server do
     tracked_state
   end
 
-  defp register_provisional_handoff(state, ref, caller_mon, call_token) do
+  defp register_provisional_handoff(state, ref, owner, caller_mon, call_token) do
     handoff_token = if call_token == nil, do: make_ref(), else: call_token
-    entry = %{ref: ref, mon_ref: caller_mon, buffered_events: []}
+    entry = %{ref: ref, owner: owner, mon_ref: caller_mon, buffered_events: []}
 
     next_state = %{
       state
@@ -1629,6 +1787,22 @@ defmodule Zeroconf.Server do
     }
 
     {handoff_token, next_state}
+  end
+
+  defp retire_terminal_handle(state, ref, owner, payload) do
+    routed_state = route_or_buffer_event(state, ref, owner, payload)
+
+    case Registry.cancel(routed_state.registry, ref) do
+      {:ok, entry, action, next_registry} ->
+        if action == :demonitor do
+          Process.demonitor(entry.mon_ref, [:flush])
+        end
+
+        %{routed_state | registry: next_registry}
+
+      :error ->
+        routed_state
+    end
   end
 
   defp route_or_buffer_event(
@@ -1653,18 +1827,6 @@ defmodule Zeroconf.Server do
     end
   end
 
-  defp flush_buffered_events(_registry, _ref, []), do: :ok
-
-  defp flush_buffered_events(registry, ref, buffered_events) do
-    case Registry.lookup_by_ref(registry, ref) do
-      {:ok, %{owner: owner}} ->
-        send_buffered_events(owner, ref, reverse_list(buffered_events, []))
-
-      :error ->
-        :ok
-    end
-  end
-
   defp send_buffered_events(_owner, _ref, []), do: :ok
 
   defp send_buffered_events(owner, ref, [payload | rest]) do
@@ -1676,24 +1838,24 @@ defmodule Zeroconf.Server do
     if map_size(handoffs) == 0 do
       state
     else
-      do_flush_all_provisional_handoffs(:maps.keys(handoffs), handoffs, state.registry)
+      do_flush_all_provisional_handoffs(:maps.keys(handoffs), handoffs)
       %{state | provisional_handoffs: %{}, provisional_monitors: %{}}
     end
   end
 
-  defp do_flush_all_provisional_handoffs([], _handoffs, _registry), do: :ok
+  defp do_flush_all_provisional_handoffs([], _handoffs), do: :ok
 
-  defp do_flush_all_provisional_handoffs([token | rest], handoffs, registry) do
+  defp do_flush_all_provisional_handoffs([token | rest], handoffs) do
     case Map.fetch(handoffs, token) do
-      {:ok, %{ref: ref, mon_ref: mon_ref, buffered_events: buffered_events}} ->
+      {:ok, %{ref: ref, owner: owner, mon_ref: mon_ref, buffered_events: buffered_events}} ->
         Process.demonitor(mon_ref, [:flush])
-        flush_buffered_events(registry, ref, buffered_events)
+        send_buffered_events(owner, ref, reverse_list(buffered_events, []))
 
       :error ->
         :ok
     end
 
-    do_flush_all_provisional_handoffs(rest, handoffs, registry)
+    do_flush_all_provisional_handoffs(rest, handoffs)
   end
 
   defp drop_provisional_handoffs_for_entries(state, []), do: state
@@ -1860,24 +2022,34 @@ defmodule Zeroconf.Server do
     min(max(deadline_ms - :erlang.monotonic_time(:millisecond), 0), @max_timeout)
   end
 
-  defp cancel_late_handle({:service_registered, handle, %Service{}}, registry, backend, bs) do
-    cancel_untracked_handle(handle, registry, backend, bs)
+  defp cancel_late_handle(
+         {:service_registered, handle, %Service{}},
+         registry,
+         backend,
+         bs,
+         batch_retired
+       ) do
+    cancel_untracked_handle(handle, registry, backend, bs, batch_retired)
   end
 
-  defp cancel_late_handle({:handle, handle}, registry, backend, bs) do
-    cancel_untracked_handle(handle, registry, backend, bs)
+  defp cancel_late_handle({:handle, handle}, registry, backend, bs, batch_retired) do
+    cancel_untracked_handle(handle, registry, backend, bs, batch_retired)
   end
 
-  defp cancel_late_handle(_other, _registry, _backend, bs), do: bs
+  defp cancel_late_handle(_other, _registry, _backend, bs, _batch_retired), do: bs
 
-  defp cancel_untracked_handle(handle, registry, backend, bs) do
-    case Registry.lookup_by_backend_ref(registry, handle) do
-      {:ok, _entry} ->
-        bs
+  defp cancel_untracked_handle(handle, registry, backend, bs, batch_retired) do
+    if Map.has_key?(batch_retired, handle) do
+      bs
+    else
+      case Registry.lookup_by_backend_ref(registry, handle) do
+        {:ok, _entry} ->
+          bs
 
-      :error ->
-        {:ok, next_bs} = backend.cancel(handle, bs)
-        next_bs
+        :error ->
+          {:ok, next_bs} = backend.cancel(handle, bs)
+          next_bs
+      end
     end
   end
 

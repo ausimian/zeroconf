@@ -26,7 +26,14 @@ defmodule Zeroconf.Backend do
   @typedoc "Opaque backend-managed state threaded through callbacks by `Zeroconf.Server`."
   @type state :: term()
 
-  @typedoc "Opaque backend-specific resource handle mapped 1-to-1 with a public `reference()`."
+  @typedoc """
+  Opaque backend-specific resource handle mapped 1-to-1 with a public
+  `reference()`.
+
+  Backends must ensure retired handle identities are not reused while stale
+  events could still arrive for them (for example by issuing fresh handle
+  identities or using generation-aware routing).
+  """
   @type handle :: term()
 
   @typedoc """
@@ -92,9 +99,32 @@ defmodule Zeroconf.Backend do
           | :ok
           | {:error, publish_error() | Error.t()}
 
-  @typedoc "Event emitted by `c:handle_info/2` for active handles or pending requests."
+  @typedoc """
+  Event emitted by `c:handle_info/2` for active handles or pending requests.
+
+    * `{:event, handle, event}` — non-terminal event delivered to the owning
+      process as `{:zeroconf, ref, event}` while keeping `handle` active and
+      usable. Use `{:event, handle, {:error, %Zeroconf.Error{}}}` for
+      recoverable errors (for example an asynchronous `update_record` rejection
+      that leaves the underlying registration handle alive).
+    * `{:terminal_event, handle, event}` — final event for a handle that the
+      backend or daemon has permanently retired (for example a late name
+      collision or a failed browse/watch). `Zeroconf.Server` delivers
+      `{:zeroconf, ref, event}` at most once to the owner, removes `ref` from
+      `Zeroconf.Machine.Registry`, demonitors the owner when its last handle
+      retires (keeping the monitor while other handles remain live), and drops
+      any subsequent `{:event, handle, _}` or `{:terminal_event, handle, _}`
+      for that retired handle. Because the backend has already freed `handle`,
+      `Zeroconf.Server` does **not** invoke `c:cancel/2` on terminal retirement
+      or on a subsequent `Zeroconf.cancel/2` (which returns `{:error, :not_found}`).
+    * `{:pending_reply, token, result}` — completion of an in-flight
+      asynchronous request started with `{:pending, token, state}`.
+    * `{:pending_retired, token}` — notification that a previously cancelled
+      pending `token` is fully retired and will never emit a late reply.
+  """
   @type backend_event ::
           {:event, handle(), event()}
+          | {:terminal_event, handle(), event()}
           | {:pending_reply, token(), pending_result()}
           | {:pending_retired, token()}
 
@@ -257,7 +287,9 @@ defmodule Zeroconf.Backend do
   @doc """
   Cancels a previously created backend handle.
 
-  `Zeroconf.Server` guarantees `cancel/2` is invoked at most once per handle.
+  `Zeroconf.Server` guarantees `cancel/2` is invoked at most once per handle
+  and is never invoked for handles already retired via
+  `{:terminal_event, handle, event}`.
   """
   @callback cancel(handle(), state()) :: {:ok, state()}
 
@@ -283,8 +315,13 @@ defmodule Zeroconf.Backend do
 
   @doc """
   Handles an asynchronous message delivered to `Zeroconf.Server`, returning a
-  list of `{:event, handle, event}`, `{:pending_reply, token, result}`, and/or
-  `{:pending_retired, token}` tuples.
+  list of `{:event, handle, event}`, `{:terminal_event, handle, event}`,
+  `{:pending_reply, token, result}`, and/or `{:pending_retired, token}` tuples.
+
+  When a single returned event batch contains both a handle-creating
+  `{:pending_reply, token, result}` and `{:event, handle, event}` or
+  `{:terminal_event, handle, event}` for that same `handle`, backends should
+  emit `{:pending_reply, ...}` before the handle events.
 
   Returning `{:stop, reason, events, state}` flushes `events`, fails any
   remaining pending callers with `{:error, %Zeroconf.Error{reason: :disconnected}}`,
