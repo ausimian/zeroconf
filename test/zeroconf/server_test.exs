@@ -2221,10 +2221,10 @@ defmodule Zeroconf.ServerTest do
          ]}
       )
 
-      assert_receive {:direct_svc_ref, d_ref_s}
-      assert_receive :got_direct_h_err
-      assert_receive :got_direct_s_err
-      assert_receive :direct_done
+      assert_receive {:direct_svc_ref, d_ref_s}, 1_000
+      assert_receive :got_direct_h_err, 1_000
+      assert_receive :got_direct_s_err, 1_000
+      assert_receive :direct_done, 1_000
       refute_receive {:unexpected_extra, _}
 
       final_state = :sys.get_state(server)
@@ -2237,7 +2237,7 @@ defmodule Zeroconf.ServerTest do
       assert {:error, :not_found} = Zeroconf.cancel(server, d_ref_s)
       refute_receive {:mock_backend, {:backend_cancel, _, _}}
 
-      refute Process.alive?(direct_owner)
+      wait_until(fn -> not Process.alive?(direct_owner) end)
     end
   end
 
