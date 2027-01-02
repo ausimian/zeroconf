@@ -752,4 +752,163 @@ defmodule ZeroconfTest do
                Zeroconf.browse_services(missing, "_http._tcp", into: self(), timeout: 0)
     end
   end
+
+  describe "service conflict and late rename semantics" do
+    test "initial collision fails with auto_rename: false and renames transparently with auto_rename: true" do
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [notify: self(), collide_names: ["R"]]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      assert {:error, :collision} =
+               Zeroconf.register_service(zc,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: false
+               )
+
+      assert {:ok, ref, %Service{name: "R (2)", type: "_http._tcp", port: 4000}} =
+               Zeroconf.register_service(zc,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: true
+               )
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+    end
+
+    test "post-establishment late rename notifies owner and keeps original ref usable" do
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [notify: self()]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      assert {:ok, ref, %Service{name: "R", type: "_http._tcp", port: 4000}} =
+               Zeroconf.register_service(zc,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 txt: [{"v", "1"}],
+                 auto_rename: true
+               )
+
+      renamed_2 = %Service{
+        name: "R #2",
+        type: "_http._tcp",
+        domain: "local",
+        port: 4000,
+        txt: [{"v", "1"}]
+      }
+
+      send(zc, {:mock_event, 1, {:service_renamed, renamed_2}})
+      assert_receive {^ref, {:service_renamed, ^renamed_2}}
+
+      assert :ok = Zeroconf.update_service_txt(zc, ref, [{"v", "2"}])
+      assert_receive {:mock_backend, {:update_service_txt, 1, [{"v", "2"}]}}
+
+      renamed_3 = %{renamed_2 | name: "R #3", txt: [{"v", "2"}]}
+      send(zc, {:mock_event, 1, {:service_renamed, renamed_3}})
+      assert_receive {^ref, {:service_renamed, ^renamed_3}}
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+    end
+
+    test "post-establishment late rename delivers to explicit :owner including handoff replay" do
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [notify: self(), pending_ops: [:register_service]]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      test_pid = self()
+
+      {owner, owner_mon} =
+        spawn_monitor(fn ->
+          receive do
+            {ref, {:service_renamed, service}} ->
+              send(test_pid, {:owner_renamed, ref, service})
+
+              receive do
+                :stop -> :ok
+              end
+          end
+        end)
+
+      reg_task =
+        Task.async(fn ->
+          Zeroconf.register_service(zc,
+            name: "R",
+            type: "_http._tcp",
+            port: 4000,
+            auto_rename: true,
+            owner: owner
+          )
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :register_service, token, _}}
+
+      initial = %Service{name: "R", type: "_http._tcp", domain: "local", port: 4000}
+      renamed = %{initial | name: "R #2"}
+
+      send(
+        zc,
+        {:mock_events,
+         [
+           {:pending_reply, token, {:service_registered, "/svc/owner-r", initial}},
+           {:event, "/svc/owner-r", {:service_renamed, renamed}}
+         ]}
+      )
+
+      assert {:ok, ref, ^initial} = Task.await(reg_task, 1_000)
+      assert_receive {:owner_renamed, ^ref, ^renamed}, 300
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert_receive {:mock_backend, {:backend_cancel, "/svc/owner-r", 1}}
+
+      send(owner, :stop)
+      assert_receive {:DOWN, ^owner_mon, :process, ^owner, :normal}
+    end
+
+    test "post-establishment terminal collision with auto_rename: false delivers error and retires ref" do
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [notify: self()]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      assert {:ok, ref, %Service{name: "Strict"}} =
+               Zeroconf.register_service(zc,
+                 name: "Strict",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: false
+               )
+
+      collision_err = Error.new(:collision, :late_conflict)
+      send(zc, {:mock_terminal_event, 1, {:error, collision_err}})
+      assert_receive {^ref, {:error, ^collision_err}}
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+      assert {:error, :not_found} = Zeroconf.update_service_txt(zc, ref, [{"v", "2"}])
+      refute_receive {:mock_backend, {:backend_cancel, 1, _}}
+
+      state = :sys.get_state(zc)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+    end
+  end
 end

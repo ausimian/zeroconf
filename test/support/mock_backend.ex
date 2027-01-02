@@ -60,6 +60,7 @@ defmodule Zeroconf.Test.MockBackend do
         {id, next_state} = alloc_handle(state)
         service = build_service(opts, actual_name)
         next_state = put_in(next_state.services[id], service)
+        maybe_schedule_script(state, :register_service_events, id)
         {:ok, id, service, next_state}
     end
   end

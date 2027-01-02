@@ -43,6 +43,27 @@ children = [
 ]
 ```
 
+Service registrations default to `auto_rename: false` (initial conflicts return
+`{:error, :collision}`; late post-establishment conflicts deliver a terminal
+`{ref, {:error, %Zeroconf.Error{reason: :collision}}}` and retire `ref`).
+With `auto_rename: true`, initial conflicts rename transparently in the
+returned `%Zeroconf.Service{}` and late post-establishment renames notify the
+`:owner` process via `{ref, {:service_renamed, %Zeroconf.Service{}}}` while
+keeping the original `ref` active for `update_service_txt/3` and `cancel/2`:
+
+```elixir
+{:ok, ref, %Zeroconf.Service{name: active_name}} =
+  Zeroconf.register_service(MyApp.Zeroconf,
+    name: "My App",
+    type: "_http._tcp",
+    port: 4000,
+    auto_rename: true
+  )
+
+# Handle late post-establishment renames in the owner process:
+#   def handle_info({^ref, {:service_renamed, %Zeroconf.Service{name: new_name}}}, state)
+```
+
 Continuous discovery functions (`browse_services/3`, `browse_service_types/2`,
 `browse_domains/2`, and `watch_record/4`) return lazy `Enumerable` streams of
 event payloads by default, opt into immediate `{ref, event}` message delivery

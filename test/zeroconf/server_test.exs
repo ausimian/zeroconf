@@ -137,6 +137,255 @@ defmodule Zeroconf.ServerTest do
       assert :ok = Server.cancel(server, ref)
     end
 
+    test "routes post-establishment {:service_renamed, %Service{}} events while keeping original ref active" do
+      server = start_server()
+
+      assert {:ok, ref, %Service{name: "R", type: "_http._tcp", port: 4000}} =
+               Server.register_service(server,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 txt: [{"v", "1"}],
+                 auto_rename: true
+               )
+
+      assert_receive {:mock_backend, {:register_service, backend_opts}}
+      assert backend_opts[:auto_rename] == true
+
+      renamed_2 = %Service{
+        name: "R #2",
+        type: "_http._tcp",
+        domain: "local",
+        port: 4000,
+        txt: [{"v", "1"}]
+      }
+
+      send(server, {:mock_event, 1, {:service_renamed, renamed_2}})
+      assert_receive {^ref, {:service_renamed, ^renamed_2}}
+
+      # Original ref stays registered and monitored; TXT updates and further renames still work
+      state_after_first = :sys.get_state(server)
+      assert Map.has_key?(state_after_first.registry.refs, ref)
+      assert map_size(state_after_first.registry.monitors) == 1
+
+      assert :ok = Server.update_service_txt(server, ref, [{"v", "2"}])
+      assert_receive {:mock_backend, {:update_service_txt, 1, [{"v", "2"}]}}
+
+      renamed_3 = %{renamed_2 | name: "R #3", txt: [{"v", "2"}]}
+      send(server, {:mock_event, 1, {:service_renamed, renamed_3}})
+      assert_receive {^ref, {:service_renamed, ^renamed_3}}
+
+      # Cancel on original ref succeeds once and drops any late renames afterwards
+      assert :ok = Server.cancel(server, ref)
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+      assert {:error, :not_found} = Server.cancel(server, ref)
+      assert {:error, :not_found} = Server.update_service_txt(server, ref, [{"v", "3"}])
+
+      send(server, {:mock_event, 1, {:service_renamed, %{renamed_3 | name: "R #4"}}})
+      _ = :sys.get_state(server)
+      refute_receive {^ref, _}
+
+      final_state = :sys.get_state(server)
+      assert final_state.registry.refs == %{}
+      assert final_state.registry.monitors == %{}
+    end
+
+    test "allows a later terminal error after a late {:service_renamed, %Service{}} event" do
+      server = start_server()
+
+      assert {:ok, ref, %Service{name: "R"}} =
+               Server.register_service(server,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: true
+               )
+
+      assert_receive {:mock_backend, {:register_service, _}}
+
+      renamed = %Service{name: "R #2", type: "_http._tcp", domain: "local", port: 4000}
+      fatal_err = Error.new(:daemon_error, :group_failed)
+
+      send(server, {:mock_event, 1, {:service_renamed, renamed}})
+      assert_receive {^ref, {:service_renamed, ^renamed}}
+
+      send(server, {:mock_terminal_event, 1, {:error, fatal_err}})
+      assert_receive {^ref, {:error, ^fatal_err}}
+
+      assert {:error, :not_found} = Server.update_service_txt(server, ref, [{"v", "2"}])
+      assert {:error, :not_found} = Server.cancel(server, ref)
+      refute_receive {:mock_backend, {:backend_cancel, 1, _}}
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+    end
+
+    test "routes post-establishment {:service_renamed, %Service{}} to distinct owner including provisional handoff replay" do
+      test_pid = self()
+
+      # 1. Sync registration with provisional handoff: rename arrives before :ack_handoff and replays on ack
+      renamed_sync = %Service{name: "R #2", type: "_http._tcp", domain: "local", port: 4000}
+      sync_server = start_server(register_service_events: [{:service_renamed, renamed_sync}])
+
+      {owner1, owner1_mon} =
+        spawn_monitor(fn ->
+          loop = fn loop ->
+            receive do
+              {ref, event} when is_reference(ref) ->
+                send(test_pid, {:owner1_event, ref, event})
+                loop.(loop)
+
+              :stop ->
+                :ok
+            end
+          end
+
+          loop.(loop)
+        end)
+
+      token1 = make_ref()
+      deadline1 = {:monotonic, System.monotonic_time(:millisecond) + 5_000, false}
+
+      assert {:zeroconf_handoff, ^token1, {:ok, ref1, %Service{name: "R"}}} =
+               GenServer.call(
+                 sync_server,
+                 {:with_deadline_token, deadline1, token1,
+                  {:register_service,
+                   [
+                     name: "R",
+                     type: "_http._tcp",
+                     port: 4000,
+                     auto_rename: true,
+                     owner: owner1
+                   ]}},
+                 :infinity
+               )
+
+      assert_receive {:mock_backend, {:register_service, _}}
+
+      # Rename was processed while provisional -> buffered, not delivered before ack
+      pre_ack = :sys.get_state(sync_server)
+      assert map_size(pre_ack.provisional_handoffs) == 1
+      refute_receive {:owner1_event, _, _}, 30
+
+      # Acking handoff replays the buffered rename to owner1 and keeps ref1 active
+      GenServer.cast(sync_server, {:ack_handoff, token1})
+      assert_receive {:owner1_event, ^ref1, {:service_renamed, ^renamed_sync}}, 300
+
+      assert :ok = Server.update_service_txt(sync_server, ref1, [{"v", "2"}])
+      assert_receive {:mock_backend, {:update_service_txt, 1, [{"v", "2"}]}}
+
+      renamed_sync_3 = %{renamed_sync | name: "R #3"}
+      send(sync_server, {:mock_event, 1, {:service_renamed, renamed_sync_3}})
+      assert_receive {:owner1_event, ^ref1, {:service_renamed, ^renamed_sync_3}}, 300
+
+      # Exiting owner1 cancels the still-active handle automatically
+      send(owner1, :stop)
+      assert_receive {:DOWN, ^owner1_mon, :process, ^owner1, :normal}
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+
+      sync_end = :sys.get_state(sync_server)
+      assert sync_end.registry.refs == %{}
+      assert sync_end.registry.monitors == %{}
+      assert sync_end.provisional_handoffs == %{}
+
+      # 2. Async pending registration with caller != owner: rename right after
+      # registration in the same batch replays cleanly on handoff ack.
+      async_server = start_server(pending_ops: [:register_service])
+      svc_initial = %Service{name: "R", type: "_http._tcp", domain: "local", port: 4000}
+      svc_renamed = %{svc_initial | name: "R #2"}
+
+      {owner2, owner2_mon} =
+        spawn_monitor(fn ->
+          loop = fn loop ->
+            receive do
+              {ref, event} when is_reference(ref) ->
+                send(test_pid, {:owner2_event, ref, event})
+                loop.(loop)
+
+              :stop ->
+                :ok
+            end
+          end
+
+          loop.(loop)
+        end)
+
+      reg_task =
+        Task.async(fn ->
+          Server.register_service(async_server,
+            name: "R",
+            type: "_http._tcp",
+            port: 4000,
+            auto_rename: true,
+            owner: owner2
+          )
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :register_service, tok, _}}
+
+      send(
+        async_server,
+        {:mock_events,
+         [
+           {:pending_reply, tok, {:service_registered, "/svc/r", svc_initial}},
+           {:event, "/svc/r", {:service_renamed, svc_renamed}}
+         ]}
+      )
+
+      assert {:ok, ref2, ^svc_initial} = Task.await(reg_task, 1_000)
+      assert_receive {:owner2_event, ^ref2, {:service_renamed, ^svc_renamed}}, 300
+
+      assert :ok = Server.cancel(async_server, ref2)
+      assert_receive {:mock_backend, {:backend_cancel, "/svc/r", 1}}
+
+      send(owner2, :stop)
+      assert_receive {:DOWN, ^owner2_mon, :process, ^owner2, :normal}
+
+      async_end = :sys.get_state(async_server)
+      assert async_end.registry.refs == %{}
+      assert async_end.registry.monitors == %{}
+      assert async_end.provisional_handoffs == %{}
+    end
+
+    test "retires handle and releases monitor on post-establishment terminal collision with auto_rename: false" do
+      server = start_server()
+
+      assert {:ok, ref, %Service{name: "Strict"}} =
+               Server.register_service(server,
+                 name: "Strict",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: false
+               )
+
+      assert_receive {:mock_backend, {:register_service, backend_opts}}
+      assert backend_opts[:auto_rename] == false
+
+      collision_err = Error.new(:collision, :late_conflict)
+      send(server, {:mock_terminal_event, 1, {:error, collision_err}})
+      assert_receive {^ref, {:error, ^collision_err}}
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.backend_refs == %{}
+      assert state.registry.owners == %{}
+      assert state.registry.monitors == %{}
+      assert state.backend_state.cancelled == []
+
+      # Subsequent operations see :not_found and backend.cancel/2 is never called
+      assert {:error, :not_found} = Server.cancel(server, ref)
+      assert {:error, :not_found} = Server.update_service_txt(server, ref, [{"v", "2"}])
+      refute_receive {:mock_backend, {:backend_cancel, 1, _}}
+
+      # Duplicate/subsequent events for the retired handle are dropped
+      send(server, {:mock_terminal_event, 1, {:error, collision_err}})
+      send(server, {:mock_event, 1, {:service_renamed, %Service{name: "X", type: "_http._tcp"}}})
+      _ = :sys.get_state(server)
+      refute_receive {^ref, _}
+    end
+
     test "validates service options and TXT records before calling backend" do
       server = start_server()
 

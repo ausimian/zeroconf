@@ -54,10 +54,14 @@ end
    recipient `pid`.
 4. **Collision by Default; Auto-Rename Opt-In**
    Service and record registrations default to `auto_rename: false`, returning
-   `{:error, :collision}` on conflict. Setting `auto_rename: true` lets the
+   `{:error, :collision}` on an initial conflict and retiring the handle with a
+   terminal `{ref, {:error, %Zeroconf.Error{reason: :collision}}}` owner event
+   on a late post-establishment conflict. Setting `auto_rename: true` lets the
    backend resolve conflicts (native auto-rename on `mDNSResponder`;
-   `GetAlternativeServiceName` + retry loop on Avahi) and return the final
-   assigned name.
+   `GetAlternativeServiceName` + retry loop on Avahi), returning the assigned
+   name in `%Zeroconf.Service{}` on initial registration and notifying `:owner`
+   via `{ref, {:service_renamed, %Zeroconf.Service{}}}` on late
+   post-establishment renames while keeping the original `ref` active.
 5. **Directly Usable IP Addresses**
    Service and host resolution yield `:inet.ip_address()` tuples
    (`{a, b, c, d}` / `{a, b, c, d, e, f, g, h}`) directly usable by `:gen_tcp`
@@ -90,6 +94,10 @@ end
 @type rr_type :: :a | :aaaa | :txt | :ptr | :srv | :cname | 1..65_535
 @type rr_class :: :in | 1..65_535
 @type family :: :any | :inet | :inet6
+
+@type registration_event ::
+        {:service_renamed, Zeroconf.Service.t()}
+        | {:error, Zeroconf.Error.t()}
 ```
 
 ### TXT Record Representation (RFC 6763)
@@ -173,6 +181,21 @@ Options for `start_link/1`:
 All publishing functions monitor `:owner` (default `self()`) and withdraw the
 registration automatically if `:owner` exits.
 
+Post-registration conflict and rename events are delivered to `:owner` as
+`{ref, event}` (`t:Zeroconf.registration_event/0`):
+
+- **`auto_rename: false` (default)** — an initial conflict returns
+  `{:error, :collision}`. A late post-establishment conflict is a terminal
+  error: `:owner` receives `{ref, {:error, %Zeroconf.Error{reason: :collision}}}`
+  once, the handle and monitor are retired automatically, and subsequent
+  `update_service_txt/3` or `cancel/2` calls return `{:error, :not_found}`.
+- **`auto_rename: true`** — an initial conflict renames transparently and
+  returns `{:ok, ref, %Zeroconf.Service{name: new_name, ...}}`. A late
+  post-establishment conflict renames the established service and delivers
+  `{ref, {:service_renamed, %Zeroconf.Service{}}}` (carrying the updated
+  effective `name`) to `:owner` while keeping the original `ref` active and
+  usable for `update_service_txt/3`, further late renames, and `cancel/2`.
+
 ```elixir
 # Register a DNS-SD service (PTR + SRV + TXT + optional subtypes)
 {:ok, ref, %Zeroconf.Service{name: actual_name}} =
@@ -185,9 +208,12 @@ registration automatically if `:owner` exits.
     domain: "local",           # default: "local"
     host: nil,                 # default: nil (daemon's default hostname)
     interface_index: 0,        # default: 0 (all interfaces)
-    auto_rename: false,        # default: false -> {:error, :collision}
+    auto_rename: false,        # default: false -> {:error, :collision} / terminal collision error
     owner: self()
   )
+# Post-establishment messages delivered to `:owner`:
+#   {ref, {:service_renamed, %Zeroconf.Service{}}}             # auto_rename: true; ref stays active
+#   {ref, {:error, %Zeroconf.Error{reason: :collision}}}       # auto_rename: false; ref is retired
 
 # Update the TXT record of an existing registered service in place
 :ok = Zeroconf.update_service_txt(zc, ref, [{"version", "2"}, "tls"])
