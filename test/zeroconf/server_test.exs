@@ -1262,10 +1262,205 @@ defmodule Zeroconf.ServerTest do
 
       assert {:error, %Error{reason: :timeout, detail: :browse_services}} = Task.await(t, 1_000)
       assert_receive {:mock_backend, {:backend_cancel, "/browse/expired-reply", 1}}
+      refute_receive {:mock_backend, {:backend_cancel_pending, ^tok, _}}
 
       state = :sys.get_state(server)
       assert state.registry.refs == %{}
       assert state.pending == %{}
+    end
+
+    test "rejected :ok pending reply on expired deadline calls cancel_pending/2 once and returns :timeout" do
+      server = start_server(pending_ops: [:update_record])
+      rec = %Record{name: "host.local", type: :txt, rdata: <<3, "a=1">>, ttl: 120}
+      assert {:ok, rec_ref} = Server.register_record(server, rec)
+
+      t = Task.async(fn -> Server.update_record(server, rec_ref, <<3, "a=2">>, [], 30) end)
+      assert_receive {:mock_backend, {:pending_started, :update_record, tok, _}}
+
+      :sys.suspend(server)
+      send(server, {:mock_pending_reply, tok, :ok})
+      Process.sleep(50)
+      :sys.resume(server)
+
+      assert {:error, %Error{reason: :timeout, detail: :update_record}} = Task.await(t, 1_000)
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^tok, 1}}
+
+      state = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel_pending, ^tok, 2}}
+      assert state.pending == %{}
+      assert state.pending_monitors == %{}
+      assert state.pending_order == []
+      assert Map.has_key?(state.registry.refs, rec_ref)
+    end
+
+    test "rejected :ok pending reply for dead caller calls cancel_pending/2 once" do
+      server = start_server(pending_ops: [:update_record])
+      rec = %Record{name: "host.local", type: :txt, rdata: <<3, "a=1">>, ttl: 120}
+      assert {:ok, rec_ref} = Server.register_record(server, rec)
+
+      caller =
+        spawn(fn ->
+          Server.update_record(server, rec_ref, <<3, "a=2">>, [], :infinity)
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :update_record, tok, _}}
+
+      :sys.suspend(server)
+      send(server, {:mock_pending_reply, tok, :ok})
+      Process.exit(caller, :kill)
+      wait_until(fn -> not Process.alive?(caller) end)
+      :sys.resume(server)
+
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^tok, 1}}
+
+      state = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel_pending, ^tok, 2}}
+      assert state.pending == %{}
+      assert state.pending_monitors == %{}
+      assert state.pending_order == []
+      assert Map.has_key?(state.registry.refs, rec_ref)
+    end
+
+    test "rejected :ok pending reply works cleanly when backend omits optional cancel_pending/2" do
+      defmodule RejectedOkWithoutCancelBackend do
+        @behaviour Zeroconf.Backend
+
+        @impl true
+        def init(opts), do: {:ok, %{notify: Keyword.fetch!(opts, :notify), next: 1}}
+        @impl true
+        def register_service(_opts, st), do: {:error, :collision, st}
+        @impl true
+        def update_service_txt(_h, _txt, st), do: {:ok, st}
+        @impl true
+        def register_alias(_h, _ip, _opts, st), do: {:error, :collision, st}
+        @impl true
+        def register_record(_r, _opts, st), do: {:ok, st.next, %{st | next: st.next + 1}}
+
+        @impl true
+        def update_record(_h, _rd, _opts, st) do
+          tok = {:tok, st.next}
+          send(st.notify, {:update_started, tok})
+          {:pending, tok, %{st | next: st.next + 1}}
+        end
+
+        @impl true
+        def browse_services(_t, _opts, st), do: {:ok, st.next, %{st | next: st.next + 1}}
+        @impl true
+        def browse_service_types(_opts, st), do: {:ok, st.next, %{st | next: st.next + 1}}
+        @impl true
+        def browse_domains(_opts, st), do: {:ok, st.next, %{st | next: st.next + 1}}
+        @impl true
+        def watch_record(_n, _t, _opts, st), do: {:ok, st.next, %{st | next: st.next + 1}}
+
+        @impl true
+        def resolve_service_meta(_i, _opts, st),
+          do: {:error, Error.new(:unsupported, :resolve), st}
+
+        @impl true
+        def watch_host(_h, _opts, st), do: {:ok, st.next, %{st | next: st.next + 1}}
+        @impl true
+        def resolve_address(_ip, _opts, st), do: {:error, Error.new(:unsupported, :resolve), st}
+        @impl true
+        def cancel(_h, st), do: {:ok, st}
+
+        @impl true
+        def handle_info({:reply_ok, tok}, st), do: {:ok, [{:pending_reply, tok, :ok}], st}
+        def handle_info(_msg, st), do: {:ok, [], st}
+
+        @impl true
+        def terminate(_reason, _st), do: :ok
+      end
+
+      {:ok, server} =
+        Server.start_link(
+          backend: RejectedOkWithoutCancelBackend,
+          backend_opts: [notify: self()]
+        )
+
+      rec = %Record{name: "host.local", type: :txt, rdata: <<3, "a=1">>, ttl: 120}
+      assert {:ok, rec_ref} = Server.register_record(server, rec)
+
+      # 1. Expired deadline with late :ok reply.
+      t = Task.async(fn -> Server.update_record(server, rec_ref, <<3, "a=2">>, [], 30) end)
+      assert_receive {:update_started, tok1}
+
+      :sys.suspend(server)
+      send(server, {:reply_ok, tok1})
+      Process.sleep(50)
+      :sys.resume(server)
+
+      assert {:error, %Error{reason: :timeout, detail: :update_record}} = Task.await(t, 1_000)
+
+      # 2. Dead caller with late :ok reply.
+      caller =
+        spawn(fn ->
+          Server.update_record(server, rec_ref, <<3, "a=3">>, [], :infinity)
+        end)
+
+      assert_receive {:update_started, tok2}
+
+      :sys.suspend(server)
+      send(server, {:reply_ok, tok2})
+      Process.exit(caller, :kill)
+      wait_until(fn -> not Process.alive?(caller) end)
+      :sys.resume(server)
+
+      state = :sys.get_state(server)
+      assert state.pending == %{}
+      assert state.pending_monitors == %{}
+      assert state.pending_order == []
+      assert Map.has_key?(state.registry.refs, rec_ref)
+    end
+
+    test "rejected non-:ok pending replies do not spuriously call cancel_pending/2" do
+      server = start_server(pending_ops: [:update_record, :resolve_address])
+      rec = %Record{name: "host.local", type: :txt, rdata: <<3, "a=1">>, ttl: 120}
+      assert {:ok, rec_ref} = Server.register_record(server, rec)
+
+      # 1. Expired deadline with {:error, _} reply.
+      t_err = Task.async(fn -> Server.update_record(server, rec_ref, <<3, "a=2">>, [], 30) end)
+      assert_receive {:mock_backend, {:pending_started, :update_record, tok_err, _}}
+
+      :sys.suspend(server)
+      send(server, {:mock_pending_reply, tok_err, {:error, Error.new(:daemon_error, :boom)}})
+      Process.sleep(50)
+      :sys.resume(server)
+
+      assert {:error, %Error{reason: :timeout, detail: :update_record}} = Task.await(t_err, 1_000)
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel_pending, ^tok_err, _}}
+
+      # 2. Dead caller with {:error, _} reply.
+      caller =
+        spawn(fn ->
+          Server.update_record(server, rec_ref, <<3, "a=3">>, [], :infinity)
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :update_record, tok_dead_err, _}}
+
+      :sys.suspend(server)
+      send(server, {:mock_pending_reply, tok_dead_err, {:error, Error.new(:daemon_error, :boom)}})
+      Process.exit(caller, :kill)
+      wait_until(fn -> not Process.alive?(caller) end)
+      :sys.resume(server)
+
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel_pending, ^tok_dead_err, _}}
+
+      # 3. Expired deadline with {:value, _} reply.
+      t_val = Task.async(fn -> Server.resolve_address(server, {10, 0, 0, 1}, timeout: 30) end)
+      assert_receive {:mock_backend, {:pending_started, :resolve_address, tok_val, _}}
+
+      :sys.suspend(server)
+      send(server, {:mock_pending_reply, tok_val, {:value, "late.local"}})
+      Process.sleep(50)
+      :sys.resume(server)
+
+      assert {:error, %Error{reason: :timeout, detail: :resolve_address}} =
+               Task.await(t_val, 1_000)
+
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel_pending, ^tok_val, _}}
     end
 
     test "provisional handoff rolls back handle when distinct caller dies before ack and commits when caller acks then exits" do

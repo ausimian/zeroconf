@@ -337,8 +337,12 @@ defmodule Zeroconf.Backend do
   started with `{:pending, token, state}`.
 
   Invoked by `Zeroconf.Server` when the caller exits or the request deadline
-  expires before a `{:pending_reply, token, result}` arrives. Implementations
-  must treat unknown or already-completed tokens as idempotent no-ops.
+  expires before a `{:pending_reply, token, result}` arrives, and also when
+  `Zeroconf.Server` rejects a late `:ok` pending reply (for example, an
+  asynchronous update whose deadline expired or whose caller exited before the
+  completion was accepted). Adapters that support rollback can use this signal
+  to undo the rejected mutation; adapters without rollback continue to treat
+  unknown or already-completed tokens as idempotent no-ops.
 
   Return values:
 
