@@ -35,7 +35,7 @@ defmodule Zeroconf.Options do
     * `:type` (domain browse) — `:browse | :register`
     * `:owner` — `pid()` (publishing and low-level `Zeroconf.Server` subscriptions)
     * `:into` — `pid()` (opting public discovery calls into `{ref, event}` messages)
-    * `:auto_rename`, `:shared` — `boolean()`
+    * `:auto_rename`, `:shared`, `:scoped` — `boolean()`
   """
 
   use Zeroconf.Boundary,
@@ -86,8 +86,8 @@ defmodule Zeroconf.Options do
   @public_browse_service_types_keys [:domain, :interface_index, :timeout, :into]
   @public_browse_domains_keys [:type, :interface_index, :timeout, :into]
   @public_watch_record_keys [:class, :interface_index, :timeout, :into]
-  @resolve_service_keys [:timeout, :family]
-  @resolve_host_keys [:timeout, :family, :interface_index]
+  @resolve_service_keys [:timeout, :family, :scoped]
+  @resolve_host_keys [:timeout, :family, :interface_index, :scoped]
   @query_record_keys [:timeout, :class, :interface_index]
   @resolve_address_keys [:timeout, :interface_index]
 
@@ -413,10 +413,12 @@ defmodule Zeroconf.Options do
     with {:ok, map} <- parse_known_opts(opts, @resolve_service_keys) do
       timeout = fetch_opt(map, :timeout, @default_timeout)
       family = fetch_opt(map, :family, :any)
+      scoped = fetch_opt(map, :scoped, false)
 
       with :ok <- validate_timeout(timeout),
-           :ok <- validate_family(family) do
-        {:ok, [timeout: timeout, family: family]}
+           :ok <- validate_family(family),
+           :ok <- validate_boolean(scoped, :scoped) do
+        {:ok, [timeout: timeout, family: family, scoped: scoped]}
       end
     end
   end
@@ -430,11 +432,14 @@ defmodule Zeroconf.Options do
       timeout = fetch_opt(map, :timeout, @default_timeout)
       family = fetch_opt(map, :family, :any)
       interface_index = fetch_opt(map, :interface_index, 0)
+      scoped = fetch_opt(map, :scoped, false)
 
       with :ok <- validate_timeout(timeout),
            :ok <- validate_family(family),
-           :ok <- validate_interface_index(interface_index) do
-        {:ok, [timeout: timeout, family: family, interface_index: interface_index]}
+           :ok <- validate_interface_index(interface_index),
+           :ok <- validate_boolean(scoped, :scoped) do
+        {:ok,
+         [timeout: timeout, family: family, interface_index: interface_index, scoped: scoped]}
       end
     end
   end

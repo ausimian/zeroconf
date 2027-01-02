@@ -2164,4 +2164,158 @@ defmodule Zeroconf.StreamTest do
       assert_clean_server!(server)
     end
   end
+
+  describe "scoped address resolution (scoped: true)" do
+    test "default resolve_host/3 yields bare IPs deduplicated by IP even across interfaces" do
+      ll6 = {0xFE80, 0, 0, 0, 0, 0, 0, 1}
+
+      server =
+        start_server(
+          watch_host_events: [
+            {:address_added, ll6, 2},
+            {:address_added, ll6, 3},
+            {:address_added, ll6, 2},
+            :done
+          ]
+        )
+
+      assert [^ll6] = ZStream.resolve_host(server, "multi.local", timeout: 500) |> Enum.to_list()
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+    end
+
+    test "resolve_host/3 with scoped: true yields {ip, interface_index}, deduplicates per scope, and respects family and timeouts" do
+      ll6 = {0xFE80, 0, 0, 0, 0, 0, 0, 1}
+      ip4 = {192, 168, 1, 50}
+
+      server =
+        start_server(
+          watch_host_events: [
+            {:address_added, ll6, 2},
+            {:address_added, ll6, 2},
+            {:address_added, ip4, 2},
+            {:address_added, ll6, 3},
+            {:address_added, ip4, 3},
+            {:address_added, ll6, 3},
+            :done
+          ]
+        )
+
+      assert [{^ll6, 2}, {^ip4, 2}, {^ll6, 3}, {^ip4, 3}] =
+               ZStream.resolve_host(server, "multi.local",
+                 timeout: 500,
+                 family: :any,
+                 scoped: true
+               )
+               |> Enum.to_list()
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+
+      assert [{^ll6, 2}, {^ll6, 3}] =
+               ZStream.resolve_host(server, "multi.local",
+                 timeout: 500,
+                 family: :inet6,
+                 scoped: true
+               )
+               |> Enum.to_list()
+
+      assert_receive {:mock_backend, {:backend_cancel, 2, 1}}
+
+      assert [{^ip4, 2}, {^ip4, 3}] =
+               ZStream.resolve_host(server, "multi.local",
+                 timeout: 500,
+                 family: :inet,
+                 scoped: true
+               )
+               |> Enum.to_list()
+
+      assert_receive {:mock_backend, {:backend_cancel, 3, 1}}
+
+      # :infinity stays open until consumer halts
+      assert [{^ll6, 2}, {^ll6, 3}] =
+               ZStream.resolve_host(server, "multi.local",
+                 timeout: :infinity,
+                 family: :inet6,
+                 scoped: true
+               )
+               |> Enum.take(2)
+
+      assert_receive {:mock_backend, {:backend_cancel, 4, 1}}
+
+      # Drain watch_host notifications from the 4 prior enumerations
+      for _ <- 1..4 do
+        assert_receive {:mock_backend, {:watch_host, "multi.local", _}}
+      end
+
+      # timeout: 0 yields [] without starting a watch
+      assert [] ==
+               ZStream.resolve_host(server, "multi.local",
+                 timeout: 0,
+                 family: :inet6,
+                 scoped: true
+               )
+               |> Enum.to_list()
+
+      refute_receive {:mock_backend, {:watch_host, _, _}}
+    end
+
+    test "resolve_service/3 defaults to bare IPs and propagates scoped: true without leaking :scoped to backend" do
+      ll6 = {0xFE80, 0, 0, 0, 0, 0, 0, 1}
+      inst = %Instance{name: "Printer", type: "_ipp._tcp", domain: "local", interface_index: 0}
+
+      server =
+        start_server(
+          resolve_service_result:
+            {:ok,
+             %Service{
+               name: "Printer",
+               type: "_ipp._tcp",
+               domain: "local",
+               host: "printer.local",
+               port: 631,
+               interface_index: 0
+             }},
+          watch_host_events: [
+            {:address_added, ll6, 2},
+            {:address_added, ll6, 3},
+            {:address_added, ll6, 2},
+            :done
+          ]
+        )
+
+      assert {:ok, %Service{} = default_service} =
+               ZStream.resolve_service(server, inst, timeout: 500, family: :inet6)
+
+      assert [^ll6] = Enum.to_list(default_service.addresses)
+      assert_receive {:mock_backend, {:resolve_service_meta, ^inst, rsm_default_opts}}
+      refute Keyword.has_key?(rsm_default_opts, :scoped)
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+
+      assert {:ok, %Service{} = scoped_service} =
+               ZStream.resolve_service(server, inst, timeout: 500, family: :inet6, scoped: true)
+
+      assert [{^ll6, 2}, {^ll6, 3}] = Enum.to_list(scoped_service.addresses)
+      assert_receive {:mock_backend, {:resolve_service_meta, ^inst, rsm_scoped_opts}}
+      refute Keyword.has_key?(rsm_scoped_opts, :scoped)
+      assert_receive {:mock_backend, {:backend_cancel, 2, 1}}
+    end
+
+    test "rejects non-boolean :scoped on resolve_host/3 and resolve_service/3 without calling backend" do
+      server = start_server()
+      inst = %Instance{name: "Printer", type: "_ipp._tcp"}
+
+      err =
+        assert_raise Error, fn ->
+          ZStream.resolve_host(server, "printer.local", scoped: :yes)
+        end
+
+      assert err.reason == :invalid_option
+      assert err.detail == {:scoped, :yes}
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:scoped, :yes}}} =
+               ZStream.resolve_service(server, inst, scoped: :yes)
+
+      refute_receive {:mock_backend, {:watch_host, _, _}}
+      refute_receive {:mock_backend, {:resolve_service_meta, _, _}}
+    end
+  end
 end

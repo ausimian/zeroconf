@@ -47,6 +47,7 @@ defmodule Zeroconf do
   @type rr_type :: Record.rr_type()
   @type rr_class :: Record.rr_class()
   @type family :: :any | :inet | :inet6
+  @type address :: Service.address()
 
   @typedoc """
   Public continuous discovery event payloads delivered by `browse_services/3`,
@@ -460,8 +461,32 @@ defmodule Zeroconf do
 
   @doc """
   Resolves SRV + TXT metadata for `instance` and attaches a lazy `addresses`
-  stream of `:inet.ip_address()` tuples bounded by `:timeout` (default `5_000`
-  ms).
+  stream bounded by `:timeout` (default `5_000` ms).
+
+  By default (`scoped: false`), `service.addresses` yields bare
+  `:inet.ip_address()` tuples deduplicated by IP. Pass `scoped: true` to yield
+  `{ip, interface_index}` tuples deduplicated by `{ip, interface_index}` so
+  link-local IPv6 addresses reported on multiple interfaces retain their scope
+  ID.
+
+  ## Options
+
+    * `:timeout` — deadline in milliseconds (or `:infinity`), default `5_000`.
+    * `:family` — `:any` (default), `:inet`, or `:inet6`.
+    * `:scoped` — boolean; when `true`, yields `{ip, interface_index}` tuples
+      deduplicated by `{ip, interface_index}` instead of bare IP tuples
+      (default `false`).
+
+  ## Example (link-local IPv6 with `:socket`)
+
+      {:ok, service} = Zeroconf.resolve_service(zc, instance, family: :inet6, scoped: true)
+      [{ip, if_idx}] = Enum.take(service.addresses, 1)
+
+      {:ok, sock} = :socket.open(:inet6, :stream, :tcp)
+      :ok = :socket.connect(sock, %{family: :inet6, addr: ip, port: service.port, scope_id: if_idx})
+
+  When using APIs that accept a zone-qualified string (such as `"fe80::1%en0"`),
+  map `if_idx` to the interface name via `:net.if_index2name/1`.
   """
   @spec resolve_service(server(), Instance.t(), keyword()) ::
           {:ok, Service.t()} | {:error, Error.t()}
@@ -470,8 +495,32 @@ defmodule Zeroconf do
   end
 
   @doc """
-  Returns a lazy, deduplicated stream of `:inet.ip_address()` tuples resolved
-  for `hostname`, bounded by `:timeout` (default `5_000` ms).
+  Returns a lazy, deduplicated stream of address results resolved for `hostname`,
+  bounded by `:timeout` (default `5_000` ms).
+
+  By default (`scoped: false`), yields bare `:inet.ip_address()` tuples
+  deduplicated by IP. Pass `scoped: true` to yield `{ip, interface_index}`
+  tuples deduplicated by `{ip, interface_index}`, preserving the interface
+  scope ID needed for link-local IPv6 connections.
+
+  ## Options
+
+    * `:timeout` — deadline in milliseconds (or `:infinity`), default `5_000`.
+    * `:family` — `:any` (default), `:inet`, or `:inet6`.
+    * `:interface_index` — network interface index (`0` for all interfaces),
+      default `0`.
+    * `:scoped` — boolean; when `true`, yields `{ip, interface_index}` tuples
+      deduplicated by `{ip, interface_index}` instead of bare IP tuples
+      (default `false`).
+
+  ## Example (link-local IPv6 with `:socket`)
+
+      [{ip, if_idx}] =
+        Zeroconf.resolve_host(zc, "printer.local", family: :inet6, scoped: true)
+        |> Enum.take(1)
+
+      {:ok, sock} = :socket.open(:inet6, :stream, :tcp)
+      :ok = :socket.connect(sock, %{family: :inet6, addr: ip, port: port, scope_id: if_idx})
   """
   @spec resolve_host(server(), String.t(), keyword()) :: Enumerable.t()
   def resolve_host(server, hostname, opts \\ []) do

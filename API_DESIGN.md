@@ -59,10 +59,12 @@ end
    `GetAlternativeServiceName` + retry loop on Avahi) and return the final
    assigned name.
 5. **Directly Usable IP Addresses**
-   Service and host resolution always yield `:inet.ip_address()` tuples
+   Service and host resolution yield `:inet.ip_address()` tuples
    (`{a, b, c, d}` / `{a, b, c, d, e, f, g, h}`) directly usable by `:gen_tcp`
-   and `:socket`, alongside `interface_index` (usable as `scope_id` for IPv6
-   link-local addresses).
+   and `:socket` by default (`scoped: false`). Opting into `scoped: true`
+   yields `{ip, interface_index}` tuples deduplicated by `{ip, interface_index}`
+   so link-local IPv6 addresses across multiple interfaces preserve their
+   `scope_id`.
 6. **Single `cancel/2` Teardown**
    Every registration and every `into: pid` discovery subscription returns an
    opaque `reference()` cancelled uniformly via `Zeroconf.cancel(zc, ref)`.
@@ -127,7 +129,7 @@ case while supporting both key/value pairs and valueless boolean flags:
   host: String.t() | nil,
   port: :inet.port_number(),
   txt: Zeroconf.txt(),
-  addresses: Enumerable.t(),          # Stream of :inet.ip_address() tuples
+  addresses: Enumerable.t(),          # Stream of :inet.ip_address(), or {ip, interface_index} with scoped: true
   interface_index: non_neg_integer()
 }
 
@@ -311,8 +313,19 @@ Zeroconf.watch_record(zc, "myalias.local", :txt, class: :in, interface_index: 0)
 # Or collect all IPs arriving before timeout (returns [] on timeout):
 ips = Enum.to_list(service.addresses)
 
+# Opt into scoped {ip, interface_index} tuples for link-local IPv6 across interfaces:
+{:ok, %Zeroconf.Service{} = scoped_service} =
+  Zeroconf.resolve_service(zc, instance, timeout: 5_000, family: :inet6, scoped: true)
+
+[{ip6, if_idx}] = Enum.take(scoped_service.addresses, 1)
+{:ok, sock} = :socket.open(:inet6, :stream, :tcp)
+:ok = :socket.connect(sock, %{family: :inet6, addr: ip6, port: scoped_service.port, scope_id: if_idx})
+# (If a client requires a zone-qualified string like "fe80::1%en0", resolve the
+# interface name from `if_idx` via `:net.if_index2name/1`.)
+
 # Standalone host & record streams (lazy Stream.resource, deduplicated, empty on timeout)
 ips     = Zeroconf.resolve_host(zc, "myalias.local", timeout: 5_000, family: :any) |> Enum.to_list()
+scoped  = Zeroconf.resolve_host(zc, "myalias.local", timeout: 5_000, family: :inet6, scoped: true) |> Enum.to_list()
 records = Zeroconf.query_record(zc, "myalias.local", :txt, timeout: 5_000) |> Enum.to_list()
 
 # Reverse lookup (IP -> hostname)
@@ -322,7 +335,8 @@ records = Zeroconf.query_record(zc, "myalias.local", :txt, timeout: 5_000) |> En
 Stream guarantees:
 - Backed by `Stream.resource/3`: the underlying query starts on enumeration and
   cancels in `after_fun` as soon as enumeration halts or `timeout` expires.
-- Addresses are deduplicated as they arrive.
+- Addresses are deduplicated as they arrive: by `ip` when `scoped: false`
+  (default), or by `{ip, interface_index}` when `scoped: true`.
 - A timeout with no results yields an empty stream (`[]`) rather than raising.
 
 ### Optional Platform-Specific Operations

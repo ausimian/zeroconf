@@ -123,7 +123,16 @@ defmodule ZeroconfTest do
       assert {:ok, %Service{} = service} = Zeroconf.resolve_service(zc, inst, timeout: 500)
       assert [^ip] = Enum.to_list(service.addresses)
 
+      assert {:ok, %Service{} = scoped_service} =
+               Zeroconf.resolve_service(zc, inst, timeout: 500, scoped: true)
+
+      assert [{^ip, 4}] = Enum.to_list(scoped_service.addresses)
+
       assert [^ip] = Zeroconf.resolve_host(zc, "myalias.local", timeout: 500) |> Enum.to_list()
+
+      assert [{^ip, 4}] =
+               Zeroconf.resolve_host(zc, "myalias.local", timeout: 500, scoped: true)
+               |> Enum.to_list()
 
       assert [^rec] =
                Zeroconf.query_record(zc, "myalias.local", :txt, timeout: 500) |> Enum.to_list()

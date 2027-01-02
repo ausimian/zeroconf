@@ -255,12 +255,28 @@ defmodule Zeroconf.Stream do
 
   @doc """
   Resolves SRV + TXT metadata for `instance` and attaches a lazy `addresses`
-  stream of `:inet.ip_address()` tuples to the returned `%Zeroconf.Service{}`.
+  stream to the returned `%Zeroconf.Service{}`.
+
+  By default (`scoped: false`), `service.addresses` yields bare
+  `:inet.ip_address()` tuples deduplicated by IP. Pass `scoped: true` to yield
+  `{ip, interface_index}` tuples deduplicated by `{ip, interface_index}` so
+  link-local IPv6 addresses on multiple interfaces remain distinguishable.
 
   ## Options
 
     * `:timeout` — deadline in milliseconds (or `:infinity`), default `5_000`.
     * `:family` — `:any` (default), `:inet`, or `:inet6`.
+    * `:scoped` — boolean; when `true`, yields `{ip, interface_index}` tuples
+      deduplicated by `{ip, interface_index}` instead of bare IP tuples
+      (default `false`).
+
+  ## Connecting to a link-local IPv6 service
+
+      {:ok, service} = Zeroconf.resolve_service(zc, instance, family: :inet6, scoped: true)
+      [{ip, if_idx}] = Enum.take(service.addresses, 1)
+
+      {:ok, sock} = :socket.open(:inet6, :stream, :tcp)
+      :ok = :socket.connect(sock, %{family: :inet6, addr: ip, port: service.port, scope_id: if_idx})
   """
   @spec resolve_service(GenServer.server(), Instance.t(), keyword()) ::
           {:ok, Service.t()} | {:error, Error.t()}
@@ -269,15 +285,18 @@ defmodule Zeroconf.Stream do
          {:ok, parsed_opts} <- Options.parse_resolve_service_opts(opts) do
       timeout = Keyword.fetch!(parsed_opts, :timeout)
       family = Keyword.fetch!(parsed_opts, :family)
+      scoped = Keyword.fetch!(parsed_opts, :scoped)
+      meta_opts = Keyword.delete(parsed_opts, :scoped)
 
-      case Server.resolve_service_meta(server, instance, parsed_opts) do
+      case Server.resolve_service_meta(server, instance, meta_opts) do
         {:ok, %Service{host: host, interface_index: interface_index} = service}
         when is_binary(host) and byte_size(host) > 0 ->
           addresses =
             resolve_host(server, host,
               timeout: timeout,
               family: family,
-              interface_index: interface_index
+              interface_index: interface_index,
+              scoped: scoped
             )
 
           {:ok, %{service | addresses: addresses}}
@@ -292,8 +311,12 @@ defmodule Zeroconf.Stream do
   end
 
   @doc """
-  Returns a lazy stream of deduplicated `:inet.ip_address()` tuples resolved
-  for `hostname`.
+  Returns a lazy stream of deduplicated address results resolved for `hostname`.
+
+  By default (`scoped: false`), yields bare `:inet.ip_address()` tuples
+  deduplicated by IP. Pass `scoped: true` to yield `{ip, interface_index}`
+  tuples deduplicated by `{ip, interface_index}`, preserving the interface
+  scope ID needed for link-local IPv6 connections.
 
   ## Options
 
@@ -305,6 +328,18 @@ defmodule Zeroconf.Stream do
     * `:family` — `:any` (default), `:inet`, or `:inet6`.
     * `:interface_index` — network interface index (`0` for all interfaces),
       default `0`.
+    * `:scoped` — boolean; when `true`, yields `{ip, interface_index}` tuples
+      deduplicated by `{ip, interface_index}` instead of bare IP tuples
+      (default `false`).
+
+  ## Connecting to a link-local IPv6 host
+
+      [{ip, if_idx}] =
+        Zeroconf.resolve_host(zc, "printer.local", family: :inet6, scoped: true)
+        |> Enum.take(1)
+
+      {:ok, sock} = :socket.open(:inet6, :stream, :tcp)
+      :ok = :socket.connect(sock, %{family: :inet6, addr: ip, port: port, scope_id: if_idx})
   """
   @spec resolve_host(GenServer.server(), String.t(), keyword()) :: Enumerable.t()
   def resolve_host(server, hostname, opts \\ []) do
@@ -312,6 +347,7 @@ defmodule Zeroconf.Stream do
     timeout = Keyword.fetch!(parsed_opts, :timeout)
     family = Keyword.fetch!(parsed_opts, :family)
     interface_index = Keyword.fetch!(parsed_opts, :interface_index)
+    scoped = Keyword.fetch!(parsed_opts, :scoped)
 
     Stream.resource(
       fn ->
@@ -329,7 +365,7 @@ defmodule Zeroconf.Stream do
           )
         end)
       end,
-      fn state -> next_address(state, family) end,
+      fn state -> next_address(state, family, scoped) end,
       &cleanup_watch/1
     )
   end
@@ -545,12 +581,12 @@ defmodule Zeroconf.Stream do
     end
   end
 
-  defp next_address(:halted, _family), do: {:halt, :halted}
+  defp next_address(:halted, _family, _scoped), do: {:halt, :halted}
 
-  defp next_address(%{deadline: deadline} = state, family) do
+  defp next_address(%{deadline: deadline} = state, family, scoped) do
     case remaining_ms(deadline) do
       0 -> {:halt, state}
-      remaining -> receive_address(state, family, remaining)
+      remaining -> receive_address(state, family, scoped, remaining)
     end
   end
 
@@ -563,14 +599,15 @@ defmodule Zeroconf.Stream do
            seen: seen
          } = state,
          family,
+         scoped,
          remaining
        ) do
     receive do
-      {^stream_tag, ^ref, {:address_added, ip, _if_idx}} ->
+      {^stream_tag, ^ref, {:address_added, ip, if_idx}} ->
         if deadline_expired?(deadline) do
           {:halt, state}
         else
-          maybe_emit_address(ip, family, seen, state)
+          maybe_emit_address(ip, if_idx, family, scoped, seen, state)
         end
 
       {^stream_tag, ^ref, {:address_removed, _ip, _if_idx}} ->
@@ -596,9 +633,11 @@ defmodule Zeroconf.Stream do
     end
   end
 
-  defp maybe_emit_address(ip, family, seen, state) do
-    if matches_family?(ip, family) and not MapSet.member?(seen, ip) do
-      {[ip], %{state | seen: MapSet.put(seen, ip)}}
+  defp maybe_emit_address(ip, if_idx, family, scoped, seen, state) do
+    entry = if scoped, do: {ip, if_idx}, else: ip
+
+    if matches_family?(ip, family) and not MapSet.member?(seen, entry) do
+      {[entry], %{state | seen: MapSet.put(seen, entry)}}
     else
       {[], state}
     end

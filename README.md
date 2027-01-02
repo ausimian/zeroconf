@@ -63,6 +63,20 @@ events =
 :ok = Zeroconf.cancel(MyApp.Zeroconf, ref)
 ```
 
+For link-local IPv6 resolution across multiple interfaces, pass `scoped: true`
+to `resolve_service/3` or `resolve_host/3` so results include the
+`interface_index` (`{ip, interface_index}`, deduplicated per interface):
+
+```elixir
+{:ok, service} =
+  Zeroconf.resolve_service(MyApp.Zeroconf, instance, family: :inet6, scoped: true)
+
+[{ip, if_idx}] = Enum.take(service.addresses, 1)
+
+{:ok, sock} = :socket.open(:inet6, :stream, :tcp)
+:ok = :socket.connect(sock, %{family: :inet6, addr: ip, port: service.port, scope_id: if_idx})
+```
+
 ## Documentation
 
 - [API Design](API_DESIGN.md) — Public Elixir/OTP API, data types, ownership
