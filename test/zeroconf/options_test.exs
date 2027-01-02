@@ -451,7 +451,7 @@ defmodule Zeroconf.OptionsTest do
       assert {:stream, {:ok, [domain: "local", interface_index: 0, timeout: :infinity]}} ==
                Options.parse_public_browse_services_opts([])
 
-      for label <- ["_ab", "_admin", "_printer", max_label] do
+      for label <- ["_ab", "_admin", "_printer", "_café", max_label] do
         assert :ok == Options.validate_subtype(label)
 
         assert {:ok, ^caller,
@@ -505,6 +505,11 @@ defmodule Zeroconf.OptionsTest do
         "_admin\r",
         <<0, "_admin">>,
         <<"_admin", 0x7F>>,
+        <<"_a", 255>>,
+        <<"_a", 0xED, 0xA0, 0x80>>,
+        "_a\u00A0b",
+        "_a\u2003b",
+        "_a\u3000b",
         too_long
       ]
 
@@ -607,6 +612,7 @@ defmodule Zeroconf.OptionsTest do
             "_http._udp",
             "_http._tcp.",
             "_foo_sub._tcp",
+            "_café._tcp",
             "_sub._tcp",
             "_SuB._udp."
           ] do
@@ -618,6 +624,15 @@ defmodule Zeroconf.OptionsTest do
             nil,
             123,
             :_http,
+            "_http",
+            "_http.",
+            "._tcp",
+            "_http.._tcp",
+            "_http._tcp..",
+            "_admin._http._tcp",
+            "_sub._http._tcp",
+            "_admin._http._tcp.",
+            "_admin._http._udp",
             "_admin._sub._http._tcp",
             "_admin._sub._zctest._tcp",
             "_admin._SUB._http._tcp.",
@@ -627,7 +642,9 @@ defmodule Zeroconf.OptionsTest do
             "_http._tcp,_admin",
             "_zctest._tcp,_admin",
             "_http._tcp ",
-            "_http._tcp\n"
+            "_http._tcp\n",
+            "_http._tc\u00A0p",
+            <<"_http._tc", 255>>
           ] do
         assert {:error, %Error{reason: :invalid_option, detail: {:type, ^bad}}} =
                  Options.validate_browse_service_type(bad)

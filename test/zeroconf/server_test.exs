@@ -3369,6 +3369,8 @@ defmodule Zeroconf.ServerTest do
             "_",
             "_a",
             "_admin\\",
+            <<"_a", 255>>,
+            "_a\u00A0b",
             "_admin._sub._zctest._tcp",
             ",_admin",
             "_a._b"
@@ -3384,10 +3386,16 @@ defmodule Zeroconf.ServerTest do
                )
 
       for bad_type <- [
+            "_admin._http._tcp",
+            "_sub._http._tcp",
+            "_admin._http._tcp.",
+            "_admin._http._udp",
             "_admin._sub._zctest._tcp",
             "_admin._SUB._http._tcp.",
             ~S(_admin.\095sub._http._tcp),
-            "_zctest._tcp,_admin"
+            "_zctest._tcp,_admin",
+            <<"_http._tc", 255>>,
+            "_http._tc\u00A0p"
           ] do
         assert {:error, %Error{reason: :invalid_option, detail: {:type, ^bad_type}}} =
                  Server.browse_services(server, bad_type)

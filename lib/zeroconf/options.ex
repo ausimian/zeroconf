@@ -33,12 +33,12 @@ defmodule Zeroconf.Options do
     * `:timeout` — `:infinity` or `0..0xFFFF_FFFF`
     * `:family` — `:any | :inet | :inet6`
     * `:type` (domain browse) — `:browse | :register`
-    * `:subtype` (`browse_services`) — single portable DNS-SD subtype label
-      starting with `"_"` (`3..63` bytes; no `.`, `,`, `\\`, whitespace, or
-      ASCII control bytes)
-    * `:subtypes` (`register_service`) — list of single portable DNS-SD subtype
-      labels starting with `"_"` (`3..63` bytes each; no `.`, `,`, `\\`,
-      whitespace, or ASCII control bytes)
+    * `:subtype` (`browse_services`) — single portable UTF-8 DNS-SD subtype
+      label starting with `"_"` (`3..63` bytes; no `.`, `,`, `\\`, ASCII or
+      Unicode whitespace, or ASCII control bytes)
+    * `:subtypes` (`register_service`) — list of single portable UTF-8 DNS-SD
+      subtype labels starting with `"_"` (`3..63` bytes each; no `.`, `,`,
+      `\\`, ASCII or Unicode whitespace, or ASCII control bytes)
     * `:owner` — `pid()` (publishing and low-level `Zeroconf.Server` subscriptions)
     * `:into` — `pid()` (opting public discovery calls into `{ref, event}` messages)
     * `:auto_rename`, `:shared`, `:scoped` — `boolean()`
@@ -594,16 +594,18 @@ defmodule Zeroconf.Options do
   @doc """
   Validates a base DNS-SD service type passed to `browse_services`.
 
-  Rejects non-binaries, empty binaries, backslashes (`\\`), ASCII whitespace or
-  control bytes, and embedded native subtype syntax (Bonjour `,` or any label
-  after the first case-insensitively equal to `"_sub"`). Legitimate base service
-  types whose first label is `"_sub"` (such as `"_sub._tcp"`) are accepted.
-  Pass the base service type (for example `"_http._tcp"`) and supply any
-  subtype filter via the portable `:subtype` option.
+  Requires a valid UTF-8 string containing exactly two non-empty dot-separated
+  labels (with an optional single trailing `"."`, such as `"_http._tcp"`,
+  `"_sub._tcp"`, or `"_SuB._udp."`). Rejects 1-label, empty-label, and
+  3+-label forms (including `"_admin._http._tcp"`, `"_sub._http._tcp"`, and
+  Avahi `"_admin._sub._http._tcp"`), Bonjour `,` syntax, backslashes (`\\`),
+  invalid UTF-8, ASCII or Unicode whitespace, and ASCII control bytes. Pass the
+  base service type and supply any subtype filter via the portable `:subtype`
+  option.
   """
   @spec validate_browse_service_type(term()) :: :ok | {:error, Error.t()}
   def validate_browse_service_type(type) when is_binary(type) and byte_size(type) > 0 do
-    if valid_browse_service_type_bytes?(type, :first_label) do
+    if valid_utf8_portable_bytes?(type) and valid_two_label_type?(type, :label1_start) do
       :ok
     else
       {:error, Error.new(:invalid_option, {:type, type})}
@@ -615,9 +617,9 @@ defmodule Zeroconf.Options do
   end
 
   @doc """
-  Validates a single portable DNS-SD subtype label starting with `"_"`
-  (`3..63` bytes, containing no `.`, `,`, `\\`, whitespace, or ASCII control
-  bytes).
+  Validates a single portable UTF-8 DNS-SD subtype label starting with `"_"`
+  (`3..63` bytes, containing no `.`, `,`, `\\`, ASCII or Unicode whitespace, or
+  ASCII control bytes).
   """
   @spec validate_subtype(term()) :: :ok | {:error, Error.t()}
   def validate_subtype(subtype) do
@@ -926,44 +928,101 @@ defmodule Zeroconf.Options do
 
   defp valid_subtype_label?(<<"_", rest::binary>> = label)
        when byte_size(label) >= @min_subtype_bytes and byte_size(label) <= @max_label_bytes do
-    valid_subtype_bytes?(rest)
+    valid_utf8_portable_bytes?(rest) and no_dot?(rest)
   end
 
   defp valid_subtype_label?(_other), do: false
 
-  defp valid_subtype_bytes?(<<>>), do: true
+  defp no_dot?(<<>>), do: true
+  defp no_dot?(<<?., _rest::binary>>), do: false
+  defp no_dot?(<<_byte, rest::binary>>), do: no_dot?(rest)
 
-  defp valid_subtype_bytes?(<<byte, _rest::binary>>)
-       when byte <= 0x20 or byte == 0x7F or byte == ?. or byte == ?, or byte == ?\\,
-       do: false
+  defp valid_two_label_type?(<<>>, :label2_body), do: true
+  defp valid_two_label_type?(<<?.>>, :label2_body), do: true
+  defp valid_two_label_type?(<<>>, _state), do: false
 
-  defp valid_subtype_bytes?(<<_byte, rest::binary>>), do: valid_subtype_bytes?(rest)
+  defp valid_two_label_type?(<<?., rest::binary>>, :label1_body) do
+    valid_two_label_type?(rest, :label2_start)
+  end
 
-  defp valid_browse_service_type_bytes?(<<>>, _state), do: true
+  defp valid_two_label_type?(<<?., _rest::binary>>, _state), do: false
 
-  defp valid_browse_service_type_bytes?(<<?_, s, u, b, ?., _rest::binary>>, :later_label_start)
+  defp valid_two_label_type?(<<?_, s, u, b>>, :label2_start)
        when (s == ?s or s == ?S) and (u == ?u or u == ?U) and (b == ?b or b == ?B),
        do: false
 
-  defp valid_browse_service_type_bytes?(<<?_, s, u, b>>, :later_label_start)
+  defp valid_two_label_type?(<<?_, s, u, b, ?.>>, :label2_start)
        when (s == ?s or s == ?S) and (u == ?u or u == ?U) and (b == ?b or b == ?B),
        do: false
 
-  defp valid_browse_service_type_bytes?(<<?., rest::binary>>, _state) do
-    valid_browse_service_type_bytes?(rest, :later_label_start)
+  defp valid_two_label_type?(<<_byte, rest::binary>>, state) do
+    valid_two_label_type?(rest, advance_type_label_state(state))
   end
 
-  defp valid_browse_service_type_bytes?(<<byte, _rest::binary>>, _state)
-       when byte <= 0x20 or byte == 0x7F or byte == ?, or byte == ?\\,
+  defp advance_type_label_state(:label1_start), do: :label1_body
+  defp advance_type_label_state(:label1_body), do: :label1_body
+  defp advance_type_label_state(:label2_start), do: :label2_body
+  defp advance_type_label_state(:label2_body), do: :label2_body
+
+  defp valid_utf8_portable_bytes?(<<>>), do: true
+
+  defp valid_utf8_portable_bytes?(<<b1, rest::binary>>) when b1 < 0x80 do
+    valid_ascii_portable_byte?(b1) and valid_utf8_portable_bytes?(rest)
+  end
+
+  defp valid_utf8_portable_bytes?(<<b1, b2, rest::binary>>) when b1 >= 0xC2 and b1 <= 0xDF do
+    valid_utf8_2byte_non_ws?(b1, b2) and valid_utf8_portable_bytes?(rest)
+  end
+
+  defp valid_utf8_portable_bytes?(<<b1, b2, b3, rest::binary>>) when b1 >= 0xE0 and b1 <= 0xEF do
+    valid_utf8_3byte_non_ws?(b1, b2, b3) and valid_utf8_portable_bytes?(rest)
+  end
+
+  defp valid_utf8_portable_bytes?(<<b1, b2, b3, b4, rest::binary>>)
+       when b1 >= 0xF0 and b1 <= 0xF4 do
+    valid_utf8_4byte?(b1, b2, b3, b4) and valid_utf8_portable_bytes?(rest)
+  end
+
+  defp valid_utf8_portable_bytes?(_invalid), do: false
+
+  defp valid_ascii_portable_byte?(b1)
+       when b1 <= 0x20 or b1 == 0x7F or b1 == ?, or b1 == ?\\,
        do: false
 
-  defp valid_browse_service_type_bytes?(<<_byte, rest::binary>>, :first_label) do
-    valid_browse_service_type_bytes?(rest, :first_label)
+  defp valid_ascii_portable_byte?(_b1), do: true
+
+  defp valid_utf8_2byte_non_ws?(0xC2, 0x85), do: false
+  defp valid_utf8_2byte_non_ws?(0xC2, 0xA0), do: false
+  defp valid_utf8_2byte_non_ws?(_b1, b2), do: utf8_cont?(b2)
+
+  defp valid_utf8_3byte_non_ws?(b1, b2, b3) do
+    utf8_cont?(b2) and utf8_cont?(b3) and valid_utf8_3byte?(b1, b2) and
+      not unicode_whitespace_3byte?(b1, b2, b3)
   end
 
-  defp valid_browse_service_type_bytes?(<<_byte, rest::binary>>, _state) do
-    valid_browse_service_type_bytes?(rest, :later_label_body)
+  defp valid_utf8_4byte?(b1, b2, b3, b4) do
+    utf8_cont?(b2) and utf8_cont?(b3) and utf8_cont?(b4) and valid_utf8_4byte_lead?(b1, b2)
   end
+
+  defp utf8_cont?(b), do: b >= 0x80 and b <= 0xBF
+
+  defp valid_utf8_3byte?(0xE0, b2), do: b2 >= 0xA0
+  defp valid_utf8_3byte?(0xED, b2), do: b2 <= 0x9F
+  defp valid_utf8_3byte?(_b1, _b2), do: true
+
+  defp valid_utf8_4byte_lead?(0xF0, b2), do: b2 >= 0x90
+  defp valid_utf8_4byte_lead?(0xF4, b2), do: b2 <= 0x8F
+  defp valid_utf8_4byte_lead?(_b1, _b2), do: true
+
+  defp unicode_whitespace_3byte?(0xE1, 0x9A, 0x80), do: true
+  defp unicode_whitespace_3byte?(0xE1, 0xA0, 0x8E), do: true
+  defp unicode_whitespace_3byte?(0xE2, 0x80, b3) when b3 >= 0x80 and b3 <= 0x8A, do: true
+  defp unicode_whitespace_3byte?(0xE2, 0x80, 0xA8), do: true
+  defp unicode_whitespace_3byte?(0xE2, 0x80, 0xA9), do: true
+  defp unicode_whitespace_3byte?(0xE2, 0x80, 0xAF), do: true
+  defp unicode_whitespace_3byte?(0xE2, 0x81, 0x9F), do: true
+  defp unicode_whitespace_3byte?(0xE3, 0x80, 0x80), do: true
+  defp unicode_whitespace_3byte?(_b1, _b2, _b3), do: false
 
   defp validate_domain_browse_type(:browse), do: :ok
   defp validate_domain_browse_type(:register), do: :ok

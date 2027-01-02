@@ -2375,6 +2375,8 @@ defmodule Zeroconf.StreamTest do
             "_",
             "_a",
             "_admin\\",
+            <<"_a", 255>>,
+            "_a\u00A0b",
             "_admin._sub._zctest._tcp",
             ",_admin",
             "_a._b"
@@ -2400,10 +2402,16 @@ defmodule Zeroconf.StreamTest do
       assert dup_err.detail == {:duplicate_option, :subtype}
 
       for bad_type <- [
+            "_admin._http._tcp",
+            "_sub._http._tcp",
+            "_admin._http._tcp.",
+            "_admin._http._udp",
             "_admin._sub._zctest._tcp",
             "_admin._SUB._http._tcp.",
             ~S(_admin.\095sub._http._tcp),
-            "_zctest._tcp,_admin"
+            "_zctest._tcp,_admin",
+            <<"_http._tc", 255>>,
+            "_http._tc\u00A0p"
           ] do
         err =
           assert_raise Error, fn ->
