@@ -32,6 +32,32 @@ defp deps do
 end
 ```
 
+## Usage
+
+Supervise `Zeroconf` in your application's supervision tree and pass the server
+handle as the first argument to every API function:
+
+```elixir
+children = [
+  {Zeroconf, name: MyApp.Zeroconf}
+]
+```
+
+Continuous discovery functions (`browse_services/3`, `browse_service_types/2`,
+`browse_domains/2`, and `watch_record/4`) return lazy `Enumerable` streams of
+event payloads by default, and opt into immediate `{ref, event}` message
+delivery with `into: pid`:
+
+```elixir
+# Default lazy stream of event payloads (cancels automatically on halt)
+Zeroconf.browse_services(MyApp.Zeroconf, "_http._tcp")
+|> Enum.take(5)
+
+# Opt into immediate {ref, event} messages for GenServer handle_info/2
+{:ok, ref} = Zeroconf.browse_services(MyApp.Zeroconf, "_http._tcp", into: self())
+:ok = Zeroconf.cancel(MyApp.Zeroconf, ref)
+```
+
 ## Documentation
 
 - [API Design](API_DESIGN.md) — Public Elixir/OTP API, data types, ownership

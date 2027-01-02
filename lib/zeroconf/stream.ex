@@ -1,14 +1,33 @@
 defmodule Zeroconf.Stream do
   @moduledoc """
-  Layer 3 `Stream.resource/3` wrappers for host address resolution, service
-  resolution, and raw DNS record querying.
+  Layer 3 `Stream.resource/3` wrappers for continuous discovery
+  (`browse_services/3`, `browse_service_types/2`, `browse_domains/2`,
+  `watch_record/4`) and bounded resolution/querying (`resolve_service/3`,
+  `resolve_host/3`, `query_record/4`).
 
-  All streams are lazy: the underlying `Zeroconf.Server` watch starts when
-  enumeration begins and is cancelled in `after_fun` as soon as enumeration
-  halts or `timeout` expires. Results are deduplicated as they arrive, and a
-  timeout with no results yields an empty stream (`[]`) without raising.
+  All streams are lazy: the underlying `Zeroconf.Server` subscription starts
+  when enumeration begins, runs through an isolated per-enumeration relay
+  process owned by the enumerator, and is cancelled in `after_fun` as soon as
+  enumeration halts, raises, or expires. Unrelated messages in the enumerator's
+  mailbox (such as `Task` replies or other active `{other_ref, event}`
+  subscriptions) are left untouched.
 
-  ## Deadline and timeout semantics
+  ## Continuous discovery streams
+
+  `browse_services/3`, `browse_service_types/2`, `browse_domains/2`, and
+  `watch_record/4` yield event payloads directly (for example
+  `{:service_added, %Zeroconf.Instance{}}` or `{:record_removed, %Zeroconf.Record{}}`,
+  not `{ref, event}` tuples). They keep listening across `:all_for_now` until
+  the consumer halts (for example via `Enum.take/2`), the backend signals
+  `:done`, or an error occurs. Both startup failures and runtime operational
+  failures (`{:error, %Zeroconf.Error{}}` events or `Zeroconf.Server`
+  exit/disconnect) raise `%Zeroconf.Error{}`.
+
+  ## Bounded resolution & query deadline semantics
+
+  `resolve_host/3` and `query_record/4` deduplicate results as they arrive and
+  yield an empty stream (`[]`) without raising when a timeout expires with no
+  results:
 
     * **Positive `:timeout` (milliseconds)** — computes a monotonic deadline
       when enumeration starts and enforces it in both the watch-owning relay
@@ -27,11 +46,161 @@ defmodule Zeroconf.Stream do
 
   Invalid caller options (such as unknown or duplicate keys, negative timeouts,
   unknown address families, or malformed option lists) raise
-  `%Zeroconf.Error{reason: :invalid_option}` up front rather than masking
-  programming errors as empty timeouts.
+  `%Zeroconf.Error{reason: :invalid_option}` up front rather than deferring
+  validation to enumeration or masking programming errors as empty timeouts.
   """
 
   alias Zeroconf.{Error, Instance, Options, Record, Server, Service}
+
+  # ---------------------------------------------------------------------------
+  # Continuous discovery streams
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Returns a lazy stream of service discovery event payloads for `type`.
+
+  Options are validated eagerly up front; the underlying `Zeroconf.Server`
+  subscription starts when enumeration begins and cancels automatically on halt,
+  consumer exception, or enumerator exit. Re-enumerating opens a fresh
+  independent subscription.
+
+  ## Options
+
+    * `:domain` — domain to browse (default `"local"`).
+    * `:interface_index` — network interface index (`0` for all interfaces),
+      default `0`.
+  """
+  @spec browse_services(GenServer.server(), String.t(), keyword()) :: Enumerable.t()
+  def browse_services(server, type, opts \\ []) do
+    parsed_opts = validate_browse_services!(type, opts)
+    domain = Keyword.fetch!(parsed_opts, :domain)
+    interface_index = Keyword.fetch!(parsed_opts, :interface_index)
+
+    Stream.resource(
+      fn ->
+        start_watch(server, :infinity, :raise, fn target, owner, _server_deadline, _call_token ->
+          Server.browse_services(target, type,
+            domain: domain,
+            interface_index: interface_index,
+            owner: owner
+          )
+        end)
+      end,
+      &next_discovery_event/1,
+      &cleanup_watch/1
+    )
+  end
+
+  @doc """
+  Returns a lazy stream of service-type discovery event payloads.
+
+  Options are validated eagerly up front; the underlying `Zeroconf.Server`
+  subscription starts when enumeration begins and cancels automatically on halt,
+  consumer exception, or enumerator exit. Re-enumerating opens a fresh
+  independent subscription.
+
+  ## Options
+
+    * `:domain` — domain to browse (default `"local"`).
+    * `:interface_index` — network interface index (`0` for all interfaces),
+      default `0`.
+  """
+  @spec browse_service_types(GenServer.server(), keyword()) :: Enumerable.t()
+  def browse_service_types(server, opts \\ []) do
+    parsed_opts = validate_browse_service_types!(opts)
+    domain = Keyword.fetch!(parsed_opts, :domain)
+    interface_index = Keyword.fetch!(parsed_opts, :interface_index)
+
+    Stream.resource(
+      fn ->
+        start_watch(server, :infinity, :raise, fn target, owner, _server_deadline, _call_token ->
+          Server.browse_service_types(target,
+            domain: domain,
+            interface_index: interface_index,
+            owner: owner
+          )
+        end)
+      end,
+      &next_discovery_event/1,
+      &cleanup_watch/1
+    )
+  end
+
+  @doc """
+  Returns a lazy stream of domain discovery event payloads.
+
+  Options are validated eagerly up front; the underlying `Zeroconf.Server`
+  subscription starts when enumeration begins and cancels automatically on halt,
+  consumer exception, or enumerator exit. Re-enumerating opens a fresh
+  independent subscription.
+
+  ## Options
+
+    * `:type` — `:browse` (default) or `:register`.
+    * `:interface_index` — network interface index (`0` for all interfaces),
+      default `0`.
+  """
+  @spec browse_domains(GenServer.server(), keyword()) :: Enumerable.t()
+  def browse_domains(server, opts \\ []) do
+    parsed_opts = validate_browse_domains!(opts)
+    domain_type = Keyword.fetch!(parsed_opts, :type)
+    interface_index = Keyword.fetch!(parsed_opts, :interface_index)
+
+    Stream.resource(
+      fn ->
+        start_watch(server, :infinity, :raise, fn target, owner, _server_deadline, _call_token ->
+          Server.browse_domains(target,
+            type: domain_type,
+            interface_index: interface_index,
+            owner: owner
+          )
+        end)
+      end,
+      &next_discovery_event/1,
+      &cleanup_watch/1
+    )
+  end
+
+  @doc """
+  Returns a lazy stream of continuous DNS resource record watch event payloads
+  matching `name` and `rr_type`.
+
+  Options are validated eagerly up front; the underlying `Zeroconf.Server`
+  subscription starts when enumeration begins and cancels automatically on halt,
+  consumer exception, or enumerator exit. Re-enumerating opens a fresh
+  independent subscription.
+
+  ## Options
+
+    * `:class` — DNS record class, default `:in`.
+    * `:interface_index` — network interface index (`0` for all interfaces),
+      default `0`.
+  """
+  @spec watch_record(GenServer.server(), String.t(), Record.rr_type(), keyword()) ::
+          Enumerable.t()
+  def watch_record(server, name, rr_type, opts \\ []) do
+    parsed_opts = validate_watch_record!(name, rr_type, opts)
+    rr_class = Keyword.fetch!(parsed_opts, :class)
+    interface_index = Keyword.fetch!(parsed_opts, :interface_index)
+
+    Stream.resource(
+      fn ->
+        start_watch(server, :infinity, :raise, fn target, owner, _server_deadline, _call_token ->
+          Server.watch_record(target, name, rr_type,
+            class: rr_class,
+            interface_index: interface_index,
+            owner: owner
+          )
+        end)
+      end,
+      &next_discovery_event/1,
+      &cleanup_watch/1
+    )
+  end
+
+  # ---------------------------------------------------------------------------
+  # Bounded resolution & querying streams
+  # ---------------------------------------------------------------------------
 
   @doc """
   Resolves SRV + TXT metadata for `instance` and attaches a lazy `addresses`
@@ -95,7 +264,7 @@ defmodule Zeroconf.Stream do
 
     Stream.resource(
       fn ->
-        start_watch(server, timeout, fn target, owner, server_deadline, call_token ->
+        start_watch(server, timeout, :halt, fn target, owner, server_deadline, call_token ->
           Server.watch_host_until(
             target,
             hostname,
@@ -139,7 +308,7 @@ defmodule Zeroconf.Stream do
 
     Stream.resource(
       fn ->
-        start_watch(server, timeout, fn target, owner, server_deadline, call_token ->
+        start_watch(server, timeout, :halt, fn target, owner, server_deadline, call_token ->
           Server.watch_record_until(
             target,
             name,
@@ -170,9 +339,9 @@ defmodule Zeroconf.Stream do
   # and `target`, preserving FIFO delivery of final events before server
   # disconnect while releasing the watch promptly on expiry or early halt even
   # when the enumerator is busy or suspended.
-  defp start_watch(_server, 0, _start_fun), do: :halted
+  defp start_watch(_server, 0, _on_error, _start_fun), do: :halted
 
-  defp start_watch(server, timeout, start_fun) do
+  defp start_watch(server, timeout, on_error, start_fun) do
     case GenServer.whereis(server) do
       target when is_pid(target) ->
         deadline = deadline_for(timeout)
@@ -204,21 +373,20 @@ defmodule Zeroconf.Stream do
               seen: MapSet.new()
             }
 
-          {:invalid_option, %Error{} = err} ->
+          {:error, %Error{} = err} ->
             stop_relay(relay_pid, relay_mon)
             flush_stream(stream_tag)
-            raise err
-
-          :error ->
-            stop_relay(relay_pid, relay_mon)
-            flush_stream(stream_tag)
-            :halted
+            handle_start_error(err, on_error)
         end
 
       _not_running ->
-        :halted
+        handle_start_error(Error.new(:disconnected, :noproc), on_error)
     end
   end
+
+  defp handle_start_error(%Error{reason: :invalid_option} = err, _on_error), do: raise(err)
+  defp handle_start_error(%Error{} = err, :raise), do: raise(err)
+  defp handle_start_error(%Error{}, :halt), do: :halted
 
   defp start_watch_safe(target, owner, server_deadline, start_fun) do
     call_token = if server_deadline == :infinity, do: nil, else: make_ref()
@@ -226,8 +394,8 @@ defmodule Zeroconf.Stream do
     try do
       case start_fun.(target, owner, server_deadline, call_token) do
         {:ok, ref} -> {:ok, ref}
-        {:error, %Error{reason: :invalid_option} = err} -> {:invalid_option, err}
-        {:error, _reason} -> :error
+        {:error, %Error{} = err} -> {:error, err}
+        {:error, reason} -> {:error, Error.new(:daemon_error, reason)}
       end
     catch
       :exit, {:timeout, _} ->
@@ -235,10 +403,65 @@ defmodule Zeroconf.Stream do
           Server.abandon_call(target, call_token)
         end
 
-        :error
+        {:error, Error.new(:timeout)}
 
-      :exit, _reason ->
-        :error
+      :exit, reason ->
+        {:error, Error.new(:disconnected, reason)}
+    end
+  end
+
+  defp next_discovery_event(:halted), do: {:halt, :halted}
+
+  defp next_discovery_event(%{deadline: deadline} = state) do
+    case remaining_ms(deadline) do
+      0 -> {:halt, state}
+      remaining -> receive_discovery_event(state, remaining)
+    end
+  end
+
+  defp receive_discovery_event(
+         %{
+           ref: ref,
+           relay_mon: relay_mon,
+           stream_tag: stream_tag,
+           deadline: deadline
+         } = state,
+         remaining
+       ) do
+    receive do
+      {^stream_tag, ^ref, {:error, %Error{} = err}} ->
+        if deadline_expired?(deadline) do
+          {:halt, state}
+        else
+          raise err
+        end
+
+      {^stream_tag, ^ref, :done} ->
+        {:halt, state}
+
+      {^stream_tag, ^ref, event} ->
+        if deadline_expired?(deadline) do
+          {:halt, state}
+        else
+          {[event], state}
+        end
+
+      {^stream_tag, :server_down, reason} ->
+        if deadline_expired?(deadline) do
+          {:halt, %{state | target: nil}}
+        else
+          raise Error.new(:disconnected, reason)
+        end
+
+      {:DOWN, ^relay_mon, :process, _pid, reason} ->
+        if deadline_expired?(deadline) do
+          {:halt, %{state | target: nil, relay_pid: nil, relay_mon: nil}}
+        else
+          raise Error.new(:disconnected, reason)
+        end
+    after
+      remaining ->
+        {:halt, state}
     end
   end
 
@@ -281,6 +504,9 @@ defmodule Zeroconf.Stream do
 
       {^stream_tag, ^ref, {:error, _err}} ->
         {:halt, state}
+
+      {^stream_tag, :server_down, _reason} ->
+        {:halt, %{state | target: nil}}
 
       {:DOWN, ^relay_mon, :process, _pid, _reason} ->
         {:halt, %{state | target: nil, relay_pid: nil, relay_mon: nil}}
@@ -336,6 +562,9 @@ defmodule Zeroconf.Stream do
 
       {^stream_tag, ^ref, {:error, _err}} ->
         {:halt, state}
+
+      {^stream_tag, :server_down, _reason} ->
+        {:halt, %{state | target: nil}}
 
       {:DOWN, ^relay_mon, :process, _pid, _reason} ->
         {:halt, %{state | target: nil, relay_pid: nil, relay_mon: nil}}
@@ -423,7 +652,11 @@ defmodule Zeroconf.Stream do
       {:DOWN, ^enum_mon, :process, ^enumerator, _reason} ->
         :ok
 
-      {:DOWN, ^target_mon, :process, _target, _reason} ->
+      {:DOWN, ^target_mon, :process, _target, reason} ->
+        if not deadline_expired?(deadline) do
+          send(enumerator, {stream_tag, :server_down, reason})
+        end
+
         :ok
     after
       remaining ->
@@ -483,6 +716,39 @@ defmodule Zeroconf.Stream do
          interface_index: interface_index
        }) do
     {name, type, class, rdata, interface_index}
+  end
+
+  defp validate_browse_services!(type, opts) do
+    with :ok <- Options.validate_non_empty_binary(type, :type),
+         {:ok, parsed_opts} <- Options.parse_browse_services_stream_opts(opts) do
+      parsed_opts
+    else
+      {:error, %Error{} = err} -> raise err
+    end
+  end
+
+  defp validate_browse_service_types!(opts) do
+    case Options.parse_browse_service_types_stream_opts(opts) do
+      {:ok, parsed_opts} -> parsed_opts
+      {:error, %Error{} = err} -> raise err
+    end
+  end
+
+  defp validate_browse_domains!(opts) do
+    case Options.parse_browse_domains_stream_opts(opts) do
+      {:ok, parsed_opts} -> parsed_opts
+      {:error, %Error{} = err} -> raise err
+    end
+  end
+
+  defp validate_watch_record!(name, rr_type, opts) do
+    with :ok <- Options.validate_non_empty_binary(name, :name),
+         :ok <- Options.validate_rr_type(rr_type),
+         {:ok, parsed_opts} <- Options.parse_watch_record_stream_opts(opts) do
+      parsed_opts
+    else
+      {:error, %Error{} = err} -> raise err
+    end
   end
 
   defp validate_resolve_host!(hostname, opts) do

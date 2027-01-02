@@ -45,10 +45,13 @@ end
    platform backend package is not loaded. Tests and custom setups pass
    `backend: MyBackend`.
 3. **Process-Linked Ownership**
-   Every long-lived handle (registration, browser, or record watcher) monitors
-   an `owner` process (defaulting to `self()`, overridable via `owner: pid`).
-   When `owner` exits, `Zeroconf` automatically cancels the underlying backend
-   resource.
+   Every long-lived handle monitors an owning process and cancels the
+   underlying backend resource automatically when that process exits:
+   publishing calls (`register_service/2`, `register_alias/3`,
+   `register_record/3`) default to `owner: self()` (overridable via
+   `owner: pid`), lazy discovery streams are owned by the enumerating process,
+   and message-mode discovery subscriptions (`into: pid`) are owned by the
+   recipient `pid`.
 4. **Collision by Default; Auto-Rename Opt-In**
    Service and record registrations default to `auto_rename: false`, returning
    `{:error, :collision}` on conflict. Setting `auto_rename: true` lets the
@@ -61,8 +64,10 @@ end
    and `:socket`, alongside `interface_index` (usable as `scope_id` for IPv6
    link-local addresses).
 6. **Single `cancel/2` Teardown**
-   Every registration, browser, and watcher returns an opaque `reference()`
-   cancelled uniformly via `Zeroconf.cancel(zc, ref)`.
+   Every registration and every `into: pid` discovery subscription returns an
+   opaque `reference()` cancelled uniformly via `Zeroconf.cancel(zc, ref)`.
+   Lazy discovery and resolution streams cancel automatically when enumeration
+   halts, raises, expires, or the enumerating process exits.
 7. **Per-Service & Per-Record Publishing Model**
    Because `mDNSResponder` has no atomic transaction/group facility equivalent
    to Avahi's `EntryGroup`, the public API models independent services, host
@@ -213,28 +218,62 @@ tracks dynamic host IPs for alias records. Callers supply explicit IP addresses
 `interface_index` on multi-homed hosts to avoid advertising an IP across
 unrelated subnets.
 
-### Browsing & Watching (Continuous, Message-Based)
+### Browsing & Watching (Lazy Streams by Default; Message Opt-In via `into: pid`)
 
-All watchers monitor `:owner` (default `self()`), deliver messages to `:owner`,
-and stop automatically when `:owner` exits or `Zeroconf.cancel(zc, ref)` is
-called.
+All four continuous discovery functions (`browse_services/3`,
+`browse_service_types/2`, `browse_domains/2`, and `watch_record/4`) share the
+same two delivery modes:
+
+1. **Default lazy stream (`:into` omitted)** — validates options eagerly up
+   front (raising `%Zeroconf.Error{reason: :invalid_option}` on invalid,
+   unknown, or duplicate options) and returns a lazy `Stream.resource/3` of
+   event payloads (not `{ref, event}` tuples). No subscription is opened until
+   enumeration starts; re-enumerating opens a fresh independent subscription;
+   streams keep listening across `:all_for_now`, clean up promptly on early
+   halt (`Enum.take/2`), consumer exception, or enumerator exit without
+   disturbing unrelated mailbox messages, and raise `%Zeroconf.Error{}` on
+   startup failure, runtime `{:error, %Zeroconf.Error{}}` events, or server
+   disconnect.
+2. **Immediate message subscription (`into: pid`)** — validates `:into` is a
+   `pid()` (returning `{:error, %Zeroconf.Error{reason: :invalid_option}}` if
+   `:into` or another option is invalid), subscribes immediately on
+   `Zeroconf.Server` with `pid` as the monitored owner, and returns
+   `{:ok, ref}` or `{:error, %Zeroconf.Error{}}`. The recipient `pid` receives
+   `{ref, event}` messages until `Zeroconf.cancel(zc, ref)` is called or `pid`
+   exits. Passing `:owner` on public discovery functions is rejected; use
+   `:into` instead (`:owner` remains for publishing and low-level
+   `Zeroconf.Server` calls).
 
 ```elixir
-{:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", domain: "local", interface_index: 0, owner: self())
-# Messages delivered to owner:
+# Default lazy streams (yield event payloads directly)
+Zeroconf.browse_services(zc, "_http._tcp", domain: "local", interface_index: 0)
+|> Enum.take(5)
+# Yields:
+#   {:service_added, %Zeroconf.Instance{}}
+#   {:service_removed, %Zeroconf.Instance{}}
+#   :all_for_now
+
+Zeroconf.browse_service_types(zc, domain: "local", interface_index: 0)
+# Yields {:service_type_added | :service_type_removed, type, domain, interface_index}
+
+Zeroconf.browse_domains(zc, type: :browse | :register, interface_index: 0)
+# Yields {:domain_added | :domain_removed, domain, interface_index}
+
+Zeroconf.watch_record(zc, "myalias.local", :txt, class: :in, interface_index: 0)
+# Yields {:record_added | :record_removed, %Zeroconf.Record{}}
+
+# Immediate message subscriptions (for GenServer handle_info/2)
+{:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", domain: "local", interface_index: 0, into: self())
+# Messages delivered to recipient pid:
 #   {ref, {:service_added, %Zeroconf.Instance{}}}
 #   {ref, {:service_removed, %Zeroconf.Instance{}}}
 #   {ref, :all_for_now}
 #   {ref, {:error, %Zeroconf.Error{}}}
+:ok = Zeroconf.cancel(zc, ref)
 
-{:ok, ref} = Zeroconf.browse_service_types(zc, domain: "local", interface_index: 0, owner: self())
-#   {ref, {:service_type_added | :service_type_removed, type, domain, interface_index}}
-
-{:ok, ref} = Zeroconf.browse_domains(zc, type: :browse | :register, interface_index: 0, owner: self())
-#   {ref, {:domain_added | :domain_removed, domain, interface_index}}
-
-{:ok, ref} = Zeroconf.watch_record(zc, "myalias.local", :txt, interface_index: 0, owner: self())
-#   {ref, {:record_added | :record_removed, %Zeroconf.Record{}}}
+{:ok, ref} = Zeroconf.browse_service_types(zc, domain: "local", interface_index: 0, into: self())
+{:ok, ref} = Zeroconf.browse_domains(zc, type: :browse, interface_index: 0, into: self())
+{:ok, ref} = Zeroconf.watch_record(zc, "myalias.local", :txt, interface_index: 0, into: self())
 ```
 
 ### Resolution & Querying (Stream-Backed)

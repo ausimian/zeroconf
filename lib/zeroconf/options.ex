@@ -33,7 +33,8 @@ defmodule Zeroconf.Options do
     * `:timeout` — `:infinity` or `0..0xFFFF_FFFF`
     * `:family` — `:any | :inet | :inet6`
     * `:type` (domain browse) — `:browse | :register`
-    * `:owner` — `pid()`
+    * `:owner` — `pid()` (publishing and low-level `Zeroconf.Server` subscriptions)
+    * `:into` — `pid()` (opting public discovery calls into `{ref, event}` messages)
     * `:auto_rename`, `:shared` — `boolean()`
   """
 
@@ -77,6 +78,14 @@ defmodule Zeroconf.Options do
   @browse_domains_keys [:type, :interface_index, :owner]
   @watch_record_keys [:class, :interface_index, :owner]
   @watch_host_keys [:family, :interface_index, :owner]
+  @browse_services_stream_keys [:domain, :interface_index]
+  @browse_service_types_stream_keys [:domain, :interface_index]
+  @browse_domains_stream_keys [:type, :interface_index]
+  @watch_record_stream_keys [:class, :interface_index]
+  @public_browse_services_keys [:domain, :interface_index, :into]
+  @public_browse_service_types_keys [:domain, :interface_index, :into]
+  @public_browse_domains_keys [:type, :interface_index, :into]
+  @public_watch_record_keys [:class, :interface_index, :into]
   @resolve_service_keys [:timeout, :family]
   @resolve_host_keys [:timeout, :family, :interface_index]
   @query_record_keys [:timeout, :class, :interface_index]
@@ -87,6 +96,10 @@ defmodule Zeroconf.Options do
           backend: module() | nil,
           backend_opts: keyword()
         }
+
+  @type discovery_opts_result ::
+          {:stream, {:ok, keyword()} | {:error, Error.t()}}
+          | {:into, {:ok, pid(), keyword()} | {:error, Error.t()}}
 
   # ---------------------------------------------------------------------------
   # Operation option parsers
@@ -283,6 +296,118 @@ defmodule Zeroconf.Options do
            :ok <- validate_owner(owner) do
         {:ok, owner, [family: family, interface_index: interface_index]}
       end
+    end
+  end
+
+  @doc """
+  Validates and normalises stream-mode options for
+  `Zeroconf.Stream.browse_services/3`.
+  """
+  @spec parse_browse_services_stream_opts(term()) :: {:ok, keyword()} | {:error, Error.t()}
+  def parse_browse_services_stream_opts(opts) do
+    parse_browse_domain_if_stream_opts(opts, @browse_services_stream_keys)
+  end
+
+  @doc """
+  Validates and normalises stream-mode options for
+  `Zeroconf.Stream.browse_service_types/2`.
+  """
+  @spec parse_browse_service_types_stream_opts(term()) :: {:ok, keyword()} | {:error, Error.t()}
+  def parse_browse_service_types_stream_opts(opts) do
+    parse_browse_domain_if_stream_opts(opts, @browse_service_types_stream_keys)
+  end
+
+  @doc """
+  Validates and normalises stream-mode options for
+  `Zeroconf.Stream.browse_domains/2`.
+  """
+  @spec parse_browse_domains_stream_opts(term()) :: {:ok, keyword()} | {:error, Error.t()}
+  def parse_browse_domains_stream_opts(opts) do
+    with {:ok, map} <- parse_known_opts(opts, @browse_domains_stream_keys) do
+      parse_browse_domains_fields(map)
+    end
+  end
+
+  @doc """
+  Validates and normalises stream-mode options for
+  `Zeroconf.Stream.watch_record/4`.
+  """
+  @spec parse_watch_record_stream_opts(term()) :: {:ok, keyword()} | {:error, Error.t()}
+  def parse_watch_record_stream_opts(opts) do
+    with {:ok, map} <- parse_known_opts(opts, @watch_record_stream_keys) do
+      parse_watch_record_fields(map)
+    end
+  end
+
+  @doc """
+  Validates and normalises public options for `Zeroconf.browse_services/3`,
+  selecting lazy stream mode when `:into` is omitted and immediate message mode
+  when `:into` is provided.
+  """
+  @spec parse_public_browse_services_opts(term()) :: discovery_opts_result()
+  def parse_public_browse_services_opts(opts) do
+    parse_public_browse_domain_if_opts(opts, @public_browse_services_keys)
+  end
+
+  @doc """
+  Validates and normalises public options for `Zeroconf.browse_service_types/2`,
+  selecting lazy stream mode when `:into` is omitted and immediate message mode
+  when `:into` is provided.
+  """
+  @spec parse_public_browse_service_types_opts(term()) :: discovery_opts_result()
+  def parse_public_browse_service_types_opts(opts) do
+    parse_public_browse_domain_if_opts(opts, @public_browse_service_types_keys)
+  end
+
+  @doc """
+  Validates and normalises public options for `Zeroconf.browse_domains/2`,
+  selecting lazy stream mode when `:into` is omitted and immediate message mode
+  when `:into` is provided.
+  """
+  @spec parse_public_browse_domains_opts(term()) :: discovery_opts_result()
+  def parse_public_browse_domains_opts(opts) do
+    if has_into_opt?(opts) do
+      result =
+        with {:ok, map} <- parse_known_opts(opts, @public_browse_domains_keys),
+             {:ok, parsed_opts} <- parse_browse_domains_fields(map),
+             {:ok, pid} <- fetch_and_validate_into(map) do
+          {:ok, pid, parsed_opts}
+        end
+
+      {:into, result}
+    else
+      result =
+        with {:ok, map} <- parse_known_opts(opts, @public_browse_domains_keys) do
+          parse_browse_domains_fields(map)
+        end
+
+      {:stream, result}
+    end
+  end
+
+  @doc """
+  Validates and normalises public options for `Zeroconf.watch_record/4`,
+  selecting lazy stream mode when `:into` is omitted and immediate message mode
+  when `:into` is provided.
+  """
+  @spec parse_public_watch_record_opts(term()) :: discovery_opts_result()
+  def parse_public_watch_record_opts(opts) do
+    if has_into_opt?(opts) do
+      result =
+        with {:ok, map} <- parse_known_opts(opts, @public_watch_record_keys),
+             {:ok, parsed_opts} <- parse_watch_record_fields(map),
+             {:ok, pid} <- fetch_and_validate_into(map) do
+          {:ok, pid, parsed_opts}
+        end
+
+      {:into, result}
+    else
+      result =
+        with {:ok, map} <- parse_known_opts(opts, @public_watch_record_keys) do
+          parse_watch_record_fields(map)
+        end
+
+      {:stream, result}
     end
   end
 
@@ -534,6 +659,74 @@ defmodule Zeroconf.Options do
            :ok <- validate_owner(owner) do
         {:ok, owner, [domain: domain, interface_index: interface_index]}
       end
+    end
+  end
+
+  defp parse_browse_domain_if_stream_opts(opts, allowed_keys) do
+    with {:ok, map} <- parse_known_opts(opts, allowed_keys) do
+      parse_browse_domain_if_fields(map)
+    end
+  end
+
+  defp parse_public_browse_domain_if_opts(opts, allowed_keys) do
+    if has_into_opt?(opts) do
+      result =
+        with {:ok, map} <- parse_known_opts(opts, allowed_keys),
+             {:ok, parsed_opts} <- parse_browse_domain_if_fields(map),
+             {:ok, pid} <- fetch_and_validate_into(map) do
+          {:ok, pid, parsed_opts}
+        end
+
+      {:into, result}
+    else
+      result =
+        with {:ok, map} <- parse_known_opts(opts, allowed_keys) do
+          parse_browse_domain_if_fields(map)
+        end
+
+      {:stream, result}
+    end
+  end
+
+  defp parse_browse_domain_if_fields(map) do
+    domain = fetch_opt(map, :domain, "local")
+    interface_index = fetch_opt(map, :interface_index, 0)
+
+    with :ok <- validate_binary(domain, :domain),
+         :ok <- validate_interface_index(interface_index) do
+      {:ok, [domain: domain, interface_index: interface_index]}
+    end
+  end
+
+  defp parse_browse_domains_fields(map) do
+    domain_type = fetch_opt(map, :type, :browse)
+    interface_index = fetch_opt(map, :interface_index, 0)
+
+    with :ok <- validate_domain_browse_type(domain_type),
+         :ok <- validate_interface_index(interface_index) do
+      {:ok, [type: domain_type, interface_index: interface_index]}
+    end
+  end
+
+  defp parse_watch_record_fields(map) do
+    rr_class = fetch_opt(map, :class, :in)
+    interface_index = fetch_opt(map, :interface_index, 0)
+
+    with :ok <- validate_rr_class(rr_class),
+         :ok <- validate_interface_index(interface_index) do
+      {:ok, [class: rr_class, interface_index: interface_index]}
+    end
+  end
+
+  defp has_into_opt?([{:into, _val} | _rest]), do: true
+  defp has_into_opt?([_head | rest]), do: has_into_opt?(rest)
+  defp has_into_opt?(_other), do: false
+
+  defp fetch_and_validate_into(map) do
+    case Map.fetch(map, :into) do
+      {:ok, pid} when is_pid(pid) -> {:ok, pid}
+      {:ok, other} -> {:error, Error.new(:invalid_option, {:into, other})}
+      :error -> {:error, Error.new(:invalid_option, {:into, nil})}
     end
   end
 

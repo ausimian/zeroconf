@@ -239,4 +239,115 @@ defmodule Zeroconf.OptionsTest do
                Options.validate_instance(too_big)
     end
   end
+
+  describe "stream and public discovery option parsers" do
+    test "stream discovery parsers normalize valid options and reject :owner and :into" do
+      pid = self()
+
+      assert {:ok, [domain: "local", interface_index: 0]} ==
+               Options.parse_browse_services_stream_opts([])
+
+      assert {:ok, [domain: "corp.", interface_index: 2]} ==
+               Options.parse_browse_services_stream_opts(domain: "corp.", interface_index: 2)
+
+      assert {:ok, [domain: "local", interface_index: 0]} ==
+               Options.parse_browse_service_types_stream_opts([])
+
+      assert {:ok, [type: :browse, interface_index: 0]} ==
+               Options.parse_browse_domains_stream_opts([])
+
+      assert {:ok, [type: :register, interface_index: 3]} ==
+               Options.parse_browse_domains_stream_opts(type: :register, interface_index: 3)
+
+      assert {:ok, [class: :in, interface_index: 0]} ==
+               Options.parse_watch_record_stream_opts([])
+
+      assert {:ok, [class: 3, interface_index: 4]} ==
+               Options.parse_watch_record_stream_opts(class: 3, interface_index: 4)
+
+      for parser <- [
+            &Options.parse_browse_services_stream_opts/1,
+            &Options.parse_browse_service_types_stream_opts/1,
+            &Options.parse_browse_domains_stream_opts/1,
+            &Options.parse_watch_record_stream_opts/1
+          ] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}} =
+                 parser.(owner: pid)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :into}}} =
+                 parser.(into: pid)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:opts, :bad}}} = parser.(:bad)
+      end
+    end
+
+    test "public discovery parsers dispatch :stream vs :into and validate :into and :owner" do
+      pid = self()
+
+      assert {:stream, {:ok, [domain: "local", interface_index: 0]}} ==
+               Options.parse_public_browse_services_opts([])
+
+      assert {:into, {:ok, pid, [domain: "corp.", interface_index: 2]}} ==
+               Options.parse_public_browse_services_opts(
+                 domain: "corp.",
+                 interface_index: 2,
+                 into: pid
+               )
+
+      assert {:stream, {:ok, [domain: "local", interface_index: 0]}} ==
+               Options.parse_public_browse_service_types_opts([])
+
+      assert {:into, {:ok, pid, [domain: "local", interface_index: 1]}} ==
+               Options.parse_public_browse_service_types_opts(interface_index: 1, into: pid)
+
+      assert {:stream, {:ok, [type: :browse, interface_index: 0]}} ==
+               Options.parse_public_browse_domains_opts([])
+
+      assert {:into, {:ok, pid, [type: :register, interface_index: 0]}} ==
+               Options.parse_public_browse_domains_opts(type: :register, into: pid)
+
+      assert {:stream, {:ok, [class: :in, interface_index: 0]}} ==
+               Options.parse_public_watch_record_opts([])
+
+      assert {:into, {:ok, pid, [class: :in, interface_index: 4]}} ==
+               Options.parse_public_watch_record_opts(interface_index: 4, into: pid)
+
+      for parser <- [
+            &Options.parse_public_browse_services_opts/1,
+            &Options.parse_public_browse_service_types_opts/1,
+            &Options.parse_public_browse_domains_opts/1,
+            &Options.parse_public_watch_record_opts/1
+          ] do
+        assert {:stream,
+                {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}}} =
+                 parser.(owner: pid)
+
+        assert {:into,
+                {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}}} =
+                 parser.(into: pid, owner: pid)
+
+        assert {:into,
+                {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}}} =
+                 parser.(owner: pid, into: pid)
+
+        assert {:into, {:error, %Error{reason: :invalid_option, detail: {:into, :not_a_pid}}}} =
+                 parser.(into: :not_a_pid)
+
+        assert {:into, {:error, %Error{reason: :invalid_option, detail: {:into, nil}}}} =
+                 parser.(into: nil)
+
+        assert {:into,
+                {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :into}}}} =
+                 parser.(into: pid, into: pid)
+
+        assert {:stream, {:error, %Error{reason: :invalid_option, detail: {:opts, :bad}}}} =
+                 parser.(:bad)
+
+        improper_into = [{:into, pid} | :bad]
+
+        assert {:into, {:error, %Error{reason: :invalid_option, detail: {:opts, ^improper_into}}}} =
+                 parser.(improper_into)
+      end
+    end
+  end
 end

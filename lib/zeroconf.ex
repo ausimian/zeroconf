@@ -187,49 +187,191 @@ defmodule Zeroconf do
   end
 
   # ---------------------------------------------------------------------------
-  # Browsing & Watching (Continuous, Message-Based)
+  # Browsing & Watching (Lazy Streams by Default; Message Opt-In via `into: pid`)
   # ---------------------------------------------------------------------------
 
   @doc """
-  Starts browsing DNS-SD services of `type`.
+  Browses DNS-SD services of `type`.
 
-  Delivers `{ref, event}` messages to `:owner` (default `self()`).
+  By default (when `:into` is omitted), returns a lazy `Enumerable.t()` stream
+  of event payloads (`{:service_added, %Zeroconf.Instance{}}`,
+  `{:service_removed, %Zeroconf.Instance{}}`, `:all_for_now`). Options are
+  validated eagerly up front (raising `%Zeroconf.Error{reason: :invalid_option}`
+  on invalid, unknown, or duplicate options), and no subscription is opened on
+  `server` until enumeration begins. Re-enumerating opens a fresh independent
+  subscription. Streams do not stop on `:all_for_now`, clean up promptly on
+  early halt (such as `Enum.take/2`), consumer exception, or enumerator exit,
+  and raise `%Zeroconf.Error{}` on startup failure, runtime `{:error, error}`
+  events, or server disconnect.
+
+  When `into: pid` is provided, immediately opens a subscription on `server`
+  owned by `pid` and returns `{:ok, ref}` or `{:error, %Zeroconf.Error{}}`
+  (including `{:error, %Zeroconf.Error{reason: :invalid_option}}` if `:into` is
+  not a `pid()` or another option is invalid). Events are delivered to `pid` as
+  `{ref, event}` messages until `Zeroconf.cancel/2` is called or `pid` exits.
+
+  ## Options
+
+    * `:domain` — domain to browse (default `"local"`).
+    * `:interface_index` — network interface index (`0` for all interfaces),
+      default `0`.
+    * `:into` — optional recipient `pid()` opting into immediate `{ref, event}`
+      message delivery instead of a lazy stream. `:owner` is not accepted; use
+      `:into` instead.
+
+  ## Examples
+
+      Zeroconf.browse_services(zc, "_http._tcp")
+      |> Enum.take(5)
+
+      {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self())
+      :ok = Zeroconf.cancel(zc, ref)
   """
-  @spec browse_services(server(), String.t(), keyword()) :: {:ok, ref()} | {:error, Error.t()}
+  @spec browse_services(server(), String.t(), keyword()) ::
+          Enumerable.t() | {:ok, ref()} | {:error, Error.t()}
   def browse_services(server, type, opts \\ []) do
-    Server.browse_services(server, type, opts)
+    case Options.parse_public_browse_services_opts(opts) do
+      {:stream, result} ->
+        with :ok <- Options.validate_non_empty_binary(type, :type),
+             {:ok, parsed_opts} <- result do
+          Zeroconf.Stream.browse_services(server, type, parsed_opts)
+        else
+          {:error, %Error{} = err} -> raise err
+        end
+
+      {:into, result} ->
+        with :ok <- Options.validate_non_empty_binary(type, :type),
+             {:ok, pid, parsed_opts} <- result do
+          Server.browse_services(server, type, Keyword.put(parsed_opts, :owner, pid))
+        end
+    end
   end
 
   @doc """
-  Starts browsing available DNS-SD service types.
+  Browses available DNS-SD service types.
 
-  Delivers `{ref, event}` messages to `:owner` (default `self()`).
+  By default (when `:into` is omitted), returns a lazy `Enumerable.t()` stream
+  of event payloads (`{:service_type_added, type, domain, interface_index}`,
+  `{:service_type_removed, type, domain, interface_index}`, `:all_for_now`).
+  Options are validated eagerly up front (raising
+  `%Zeroconf.Error{reason: :invalid_option}` on invalid options), and startup
+  or runtime operational failures raise `%Zeroconf.Error{}`.
+
+  When `into: pid` is provided, immediately subscribes on `server` with `pid`
+  as the monitored owner and returns `{:ok, ref}` or
+  `{:error, %Zeroconf.Error{}}`, delivering `{ref, event}` messages to `pid`.
+
+  ## Options
+
+    * `:domain` — domain to browse (default `"local"`).
+    * `:interface_index` — network interface index (`0` for all interfaces),
+      default `0`.
+    * `:into` — optional recipient `pid()` opting into immediate `{ref, event}`
+      message delivery instead of a lazy stream. `:owner` is not accepted; use
+      `:into` instead.
   """
-  @spec browse_service_types(server(), keyword()) :: {:ok, ref()} | {:error, Error.t()}
+  @spec browse_service_types(server(), keyword()) ::
+          Enumerable.t() | {:ok, ref()} | {:error, Error.t()}
   def browse_service_types(server, opts \\ []) do
-    Server.browse_service_types(server, opts)
+    case Options.parse_public_browse_service_types_opts(opts) do
+      {:stream, {:ok, parsed_opts}} ->
+        Zeroconf.Stream.browse_service_types(server, parsed_opts)
+
+      {:stream, {:error, %Error{} = err}} ->
+        raise err
+
+      {:into, {:ok, pid, parsed_opts}} ->
+        Server.browse_service_types(server, Keyword.put(parsed_opts, :owner, pid))
+
+      {:into, {:error, %Error{} = err}} ->
+        {:error, err}
+    end
   end
 
   @doc """
-  Starts browsing advertised domains (`type: :browse | :register`).
+  Browses advertised domains (`type: :browse | :register`).
 
-  Delivers `{ref, event}` messages to `:owner` (default `self()`).
+  By default (when `:into` is omitted), returns a lazy `Enumerable.t()` stream
+  of event payloads (`{:domain_added, domain, interface_index}`,
+  `{:domain_removed, domain, interface_index}`, `:all_for_now`). Options are
+  validated eagerly up front (raising
+  `%Zeroconf.Error{reason: :invalid_option}` on invalid options), and startup
+  or runtime operational failures raise `%Zeroconf.Error{}`.
+
+  When `into: pid` is provided, immediately subscribes on `server` with `pid`
+  as the monitored owner and returns `{:ok, ref}` or
+  `{:error, %Zeroconf.Error{}}`, delivering `{ref, event}` messages to `pid`.
+
+  ## Options
+
+    * `:type` — `:browse` (default) or `:register`.
+    * `:interface_index` — network interface index (`0` for all interfaces),
+      default `0`.
+    * `:into` — optional recipient `pid()` opting into immediate `{ref, event}`
+      message delivery instead of a lazy stream. `:owner` is not accepted; use
+      `:into` instead.
   """
-  @spec browse_domains(server(), keyword()) :: {:ok, ref()} | {:error, Error.t()}
+  @spec browse_domains(server(), keyword()) ::
+          Enumerable.t() | {:ok, ref()} | {:error, Error.t()}
   def browse_domains(server, opts \\ []) do
-    Server.browse_domains(server, opts)
+    case Options.parse_public_browse_domains_opts(opts) do
+      {:stream, {:ok, parsed_opts}} ->
+        Zeroconf.Stream.browse_domains(server, parsed_opts)
+
+      {:stream, {:error, %Error{} = err}} ->
+        raise err
+
+      {:into, {:ok, pid, parsed_opts}} ->
+        Server.browse_domains(server, Keyword.put(parsed_opts, :owner, pid))
+
+      {:into, {:error, %Error{} = err}} ->
+        {:error, err}
+    end
   end
 
   @doc """
-  Starts a continuous watch for DNS resource records matching `name` and
-  `rr_type`.
+  Continuously watches DNS resource records matching `name` and `rr_type`.
 
-  Delivers `{ref, event}` messages to `:owner` (default `self()`).
+  By default (when `:into` is omitted), returns a lazy `Enumerable.t()` stream
+  of event payloads (`{:record_added, %Zeroconf.Record{}}`,
+  `{:record_removed, %Zeroconf.Record{}}`, `:all_for_now`). Options are
+  validated eagerly up front (raising
+  `%Zeroconf.Error{reason: :invalid_option}` on invalid options), and startup
+  or runtime operational failures raise `%Zeroconf.Error{}`.
+
+  When `into: pid` is provided, immediately subscribes on `server` with `pid`
+  as the monitored owner and returns `{:ok, ref}` or
+  `{:error, %Zeroconf.Error{}}`, delivering `{ref, event}` messages to `pid`.
+
+  ## Options
+
+    * `:class` — DNS record class, default `:in`.
+    * `:interface_index` — network interface index (`0` for all interfaces),
+      default `0`.
+    * `:into` — optional recipient `pid()` opting into immediate `{ref, event}`
+      message delivery instead of a lazy stream. `:owner` is not accepted; use
+      `:into` instead.
   """
   @spec watch_record(server(), String.t(), rr_type(), keyword()) ::
-          {:ok, ref()} | {:error, Error.t()}
+          Enumerable.t() | {:ok, ref()} | {:error, Error.t()}
   def watch_record(server, name, rr_type, opts \\ []) do
-    Server.watch_record(server, name, rr_type, opts)
+    case Options.parse_public_watch_record_opts(opts) do
+      {:stream, result} ->
+        with :ok <- Options.validate_non_empty_binary(name, :name),
+             :ok <- Options.validate_rr_type(rr_type),
+             {:ok, parsed_opts} <- result do
+          Zeroconf.Stream.watch_record(server, name, rr_type, parsed_opts)
+        else
+          {:error, %Error{} = err} -> raise err
+        end
+
+      {:into, result} ->
+        with :ok <- Options.validate_non_empty_binary(name, :name),
+             :ok <- Options.validate_rr_type(rr_type),
+             {:ok, pid, parsed_opts} <- result do
+          Server.watch_record(server, name, rr_type, Keyword.put(parsed_opts, :owner, pid))
+        end
+    end
   end
 
   # ---------------------------------------------------------------------------
