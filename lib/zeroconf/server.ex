@@ -235,7 +235,8 @@ defmodule Zeroconf.Server do
           {:ok, reference()} | {:error, Error.t()}
   def browse_services(server, type, opts \\ [], call_timeout \\ @default_call_timeout) do
     with :ok <- Options.validate_browse_service_type(type),
-         {:ok, _owner, parsed_opts} <- Options.parse_browse_services_opts(opts, self()) do
+         {:ok, _owner, parsed_opts} <- Options.parse_browse_services_opts(opts, self()),
+         :ok <- Options.validate_browse_service_subtype_pair(type, parsed_opts) do
       timeout = get_opt(parsed_opts, :timeout, :infinity)
       call_discovery(server, {:browse_services, type, opts}, timeout, call_timeout)
     end
@@ -987,7 +988,8 @@ defmodule Zeroconf.Server do
          state
        ) do
     with :ok <- Options.validate_browse_service_type(type),
-         {:ok, owner, parsed_opts} <- Options.parse_browse_services_opts(opts, caller_pid) do
+         {:ok, owner, parsed_opts} <- Options.parse_browse_services_opts(opts, caller_pid),
+         :ok <- Options.validate_browse_service_subtype_pair(type, parsed_opts) do
       timeout = get_opt(parsed_opts, :timeout, :infinity)
 
       {effective_deadline, watch_deadline} =

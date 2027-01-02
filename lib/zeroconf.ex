@@ -334,7 +334,8 @@ defmodule Zeroconf do
 
   defp browse_services_stream(server, type, result) do
     with :ok <- Options.validate_browse_service_type(type),
-         {:ok, parsed_opts} <- result do
+         {:ok, parsed_opts} <- result,
+         :ok <- Options.validate_browse_service_subtype_pair(type, parsed_opts) do
       Zeroconf.Stream.browse_services(server, type, parsed_opts)
     else
       {:error, %Error{} = err} -> raise err
@@ -343,7 +344,8 @@ defmodule Zeroconf do
 
   defp browse_services_into(server, type, result) do
     with :ok <- Options.validate_browse_service_type(type),
-         {:ok, pid, parsed_opts} <- result do
+         {:ok, pid, parsed_opts} <- result,
+         :ok <- Options.validate_browse_service_subtype_pair(type, parsed_opts) do
       subscribe_into(fn ->
         Server.browse_services(server, type, Keyword.put(parsed_opts, :owner, pid))
       end)

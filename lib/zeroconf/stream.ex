@@ -846,7 +846,8 @@ defmodule Zeroconf.Stream do
 
   defp validate_browse_services!(type, opts) do
     with :ok <- Options.validate_browse_service_type(type),
-         {:ok, parsed_opts} <- Options.parse_browse_services_stream_opts(opts) do
+         {:ok, parsed_opts} <- Options.parse_browse_services_stream_opts(opts),
+         :ok <- Options.validate_browse_service_subtype_pair(type, parsed_opts) do
       parsed_opts
     else
       {:error, %Error{} = err} -> raise err

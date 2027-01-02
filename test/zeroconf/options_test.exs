@@ -650,5 +650,24 @@ defmodule Zeroconf.OptionsTest do
                  Options.validate_browse_service_type(bad)
       end
     end
+
+    test "validate_browse_service_subtype_pair/2 rejects reserved _dns-sd._udp + _services combination" do
+      for type <- ["_dns-sd._udp", "_dns-sd._udp.", "_DnS-Sd._UDP", "_DnS-Sd._UDP."],
+          subtype <- ["_services", "_SeRvIcEs", "_SERVICES"] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:subtype, ^subtype}}} =
+                 Options.validate_browse_service_subtype_pair(type, subtype: subtype)
+      end
+
+      assert :ok == Options.validate_browse_service_subtype_pair("_dns-sd._udp", [])
+
+      assert :ok ==
+               Options.validate_browse_service_subtype_pair("_dns-sd._udp", subtype: "_admin")
+
+      assert :ok ==
+               Options.validate_browse_service_subtype_pair("_http._tcp", subtype: "_services")
+
+      assert :ok ==
+               Options.validate_browse_service_subtype_pair("_http._tcp", subtype: "_SeRvIcEs")
+    end
   end
 end

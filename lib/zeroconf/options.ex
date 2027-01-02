@@ -631,6 +631,27 @@ defmodule Zeroconf.Options do
   end
 
   @doc """
+  Validates that `type` and an optional `:subtype` in `parsed_opts` do not form
+  the reserved Bonjour service-type enumeration combination (`"_dns-sd._udp"`
+  with `subtype: "_services"`, case-insensitively, with or without a trailing
+  `"."`).
+  """
+  @spec validate_browse_service_subtype_pair(String.t(), keyword()) :: :ok | {:error, Error.t()}
+  def validate_browse_service_subtype_pair(type, parsed_opts) do
+    case fetch_kw_opt(parsed_opts, :subtype) do
+      :error ->
+        :ok
+
+      {:ok, subtype} ->
+        if dns_sd_udp_type?(type) and services_subtype?(subtype) do
+          {:error, Error.new(:invalid_option, {:subtype, subtype})}
+        else
+          :ok
+        end
+    end
+  end
+
+  @doc """
   Validates DNS record RDATA (`is_binary/1` and `byte_size <= 65_535`).
   """
   @spec validate_rdata(term()) :: :ok | {:error, Error.t()}
@@ -1023,6 +1044,38 @@ defmodule Zeroconf.Options do
   defp unicode_whitespace_3byte?(0xE2, 0x81, 0x9F), do: true
   defp unicode_whitespace_3byte?(0xE3, 0x80, 0x80), do: true
   defp unicode_whitespace_3byte?(_b1, _b2, _b3), do: false
+
+  defp fetch_kw_opt([], _key), do: :error
+  defp fetch_kw_opt([{key, val} | _rest], key), do: {:ok, val}
+  defp fetch_kw_opt([_other | rest], key), do: fetch_kw_opt(rest, key)
+
+  defp dns_sd_udp_type?(type) when byte_size(type) == 12 do
+    ascii_ieq?(type, "_dns-sd._udp")
+  end
+
+  defp dns_sd_udp_type?(type) when byte_size(type) == 13 do
+    ascii_ieq?(type, "_dns-sd._udp.")
+  end
+
+  defp dns_sd_udp_type?(_other), do: false
+
+  defp services_subtype?(subtype) when byte_size(subtype) == 9 do
+    ascii_ieq?(subtype, "_services")
+  end
+
+  defp services_subtype?(_other), do: false
+
+  defp ascii_ieq?(<<>>, <<>>), do: true
+
+  defp ascii_ieq?(<<b1, r1::binary>>, <<b2, r2::binary>>) do
+    ascii_byte_ieq?(b1, b2) and ascii_ieq?(r1, r2)
+  end
+
+  defp ascii_ieq?(_a, _b), do: false
+
+  defp ascii_byte_ieq?(b, b), do: true
+  defp ascii_byte_ieq?(b1, b2) when b2 >= ?a and b2 <= ?z and b1 == b2 - 32, do: true
+  defp ascii_byte_ieq?(_b1, _b2), do: false
 
   defp validate_domain_browse_type(:browse), do: :ok
   defp validate_domain_browse_type(:register), do: :ok

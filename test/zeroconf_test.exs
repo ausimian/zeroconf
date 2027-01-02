@@ -987,14 +987,21 @@ defmodule ZeroconfTest do
       refute Keyword.has_key?(plain_opts, :subtype)
       assert :ok = Zeroconf.cancel(zc, plain_ref)
 
-      # 4. Legitimate base service types whose first label is _sub work in stream and into: pid modes
-      for service_type <- ["_sub._tcp", "_SuB._udp."] do
+      # 4. Legitimate _sub base types and _services on ordinary types work in both modes
+      for {service_type, extra_opts} <- [
+            {"_sub._tcp", []},
+            {"_SuB._udp.", []},
+            {"_http._tcp", [subtype: "_services"]}
+          ] do
         assert [{:service_added, ^inst}] =
-                 Zeroconf.browse_services(zc, service_type, timeout: 500) |> Enum.take(1)
+                 Zeroconf.browse_services(zc, service_type, [{:timeout, 500} | extra_opts])
+                 |> Enum.take(1)
 
         assert_receive {:mock_backend, {:browse_services, ^service_type, _}}
 
-        assert {:ok, sub_type_ref} = Zeroconf.browse_services(zc, service_type, into: self())
+        assert {:ok, sub_type_ref} =
+                 Zeroconf.browse_services(zc, service_type, [{:into, self()} | extra_opts])
+
         assert_receive {:mock_backend, {:browse_services, ^service_type, _}}
         assert :ok = Zeroconf.cancel(zc, sub_type_ref)
       end
@@ -1052,6 +1059,20 @@ defmodule ZeroconfTest do
 
         assert {:error, %Error{reason: :invalid_option, detail: {:type, ^bad_type}}} =
                  Zeroconf.browse_services(zc, bad_type, into: self())
+      end
+
+      for type <- ["_dns-sd._udp", "_DnS-Sd._UDP."],
+          subtype <- ["_services", "_SeRvIcEs"] do
+        err =
+          assert_raise Error, fn ->
+            Zeroconf.browse_services(zc, type, subtype: subtype)
+          end
+
+        assert err.reason == :invalid_option
+        assert err.detail == {:subtype, subtype}
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:subtype, ^subtype}}} =
+                 Zeroconf.browse_services(zc, type, subtype: subtype, into: self())
       end
 
       # :subtype remains rejected on other discovery functions

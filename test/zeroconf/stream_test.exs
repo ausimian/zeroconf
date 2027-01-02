@@ -2422,11 +2422,26 @@ defmodule Zeroconf.StreamTest do
         assert err.detail == {:type, bad_type}
       end
 
+      for type <- ["_dns-sd._udp", "_DnS-Sd._UDP."],
+          subtype <- ["_services", "_SeRvIcEs"] do
+        err =
+          assert_raise Error, fn ->
+            ZStream.browse_services(server, type, subtype: subtype)
+          end
+
+        assert err.reason == :invalid_option
+        assert err.detail == {:subtype, subtype}
+      end
+
       refute_receive {:mock_backend, {:browse_services, _, _}}
 
-      # Legitimate base service types whose first label is _sub are accepted
-      for service_type <- ["_sub._tcp", "_SuB._udp."] do
-        assert [] == ZStream.browse_services(server, service_type, timeout: 20) |> Enum.to_list()
+      # Legitimate base service types whose first label is _sub and _services on ordinary types are accepted
+      for {service_type, opts} <- [
+            {"_sub._tcp", [timeout: 20]},
+            {"_SuB._udp.", [timeout: 20]},
+            {"_http._tcp", [subtype: "_services", timeout: 20]}
+          ] do
+        assert [] == ZStream.browse_services(server, service_type, opts) |> Enum.to_list()
         assert_receive {:mock_backend, {:browse_services, ^service_type, _}}
       end
     end

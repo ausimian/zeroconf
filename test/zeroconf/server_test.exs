@@ -3401,11 +3401,21 @@ defmodule Zeroconf.ServerTest do
                  Server.browse_services(server, bad_type)
       end
 
+      for type <- ["_dns-sd._udp", "_DnS-Sd._UDP."],
+          subtype <- ["_services", "_SeRvIcEs"] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:subtype, ^subtype}}} =
+                 Server.browse_services(server, type, subtype: subtype)
+      end
+
       refute_receive {:mock_backend, {:browse_services, _, _}}
 
-      # Legitimate base service types whose first label is _sub are accepted
-      for service_type <- ["_sub._tcp", "_SuB._udp."] do
-        assert {:ok, ref} = Server.browse_services(server, service_type)
+      # Legitimate base service types whose first label is _sub and _services on ordinary types are accepted
+      for {service_type, opts} <- [
+            {"_sub._tcp", []},
+            {"_SuB._udp.", []},
+            {"_http._tcp", [subtype: "_services"]}
+          ] do
+        assert {:ok, ref} = Server.browse_services(server, service_type, opts)
         assert_receive {:mock_backend, {:browse_services, ^service_type, _}}
         assert :ok = Server.cancel(server, ref)
       end
