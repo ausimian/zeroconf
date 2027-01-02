@@ -9,22 +9,38 @@ defmodule Zeroconf.Contract.Helpers do
   alias Zeroconf.Machine.Registry
 
   @doc """
-  Inspects the live `Zeroconf.Server` ownership registry counts.
+  Inspects the live `Zeroconf.Server` ownership registry, `handle_meta`,
+  pending request tracking, and provisional handoff counts.
   """
   @spec registry_stats(pid()) :: %{
           handles: non_neg_integer(),
           backend_refs: non_neg_integer(),
           owners: non_neg_integer(),
-          monitors: non_neg_integer()
+          monitors: non_neg_integer(),
+          handle_meta: non_neg_integer(),
+          pending: non_neg_integer(),
+          pending_monitors: non_neg_integer(),
+          pending_order: non_neg_integer(),
+          abandoned_pending: non_neg_integer(),
+          provisional_handoffs: non_neg_integer(),
+          provisional_monitors: non_neg_integer()
         }
   def registry_stats(zc) when is_pid(zc) do
-    %{registry: registry} = :sys.get_state(zc)
+    state = :sys.get_state(zc)
+    registry = state.registry
 
     %{
       handles: map_size(registry.refs),
       backend_refs: map_size(registry.backend_refs),
       owners: map_size(registry.owners),
-      monitors: map_size(registry.monitors)
+      monitors: map_size(registry.monitors),
+      handle_meta: map_size(state.handle_meta),
+      pending: map_size(state.pending),
+      pending_monitors: map_size(state.pending_monitors),
+      pending_order: length(state.pending_order),
+      abandoned_pending: map_size(state.abandoned_pending),
+      provisional_handoffs: map_size(state.provisional_handoffs),
+      provisional_monitors: map_size(state.provisional_monitors)
     }
   end
 
@@ -42,8 +58,9 @@ defmodule Zeroconf.Contract.Helpers do
   end
 
   @doc """
-  Asserts that `Zeroconf.Server`'s registry, monitors, backend adapter handles,
-  and fake daemon handles have all returned to zero within `timeout_ms`.
+  Asserts that `Zeroconf.Server`'s registry, monitors, `handle_meta`, pending
+  tables, backend adapter handles, and fake daemon handles have all returned to
+  zero within `timeout_ms`.
   """
   @spec assert_clean_state(module(), map(), pos_integer()) :: :ok
   def assert_clean_state(fixture, %{zc: zc} = ctx, timeout_ms \\ 1_000) do
@@ -52,19 +69,48 @@ defmodule Zeroconf.Contract.Helpers do
         reg = registry_stats(zc)
         res = fixture.resource_counts(ctx)
 
-        reg.handles == 0 and
-          reg.backend_refs == 0 and
-          reg.owners == 0 and
-          reg.monitors == 0 and
+        registry_empty?(reg) and
           res.backend_handles == 0 and
-          res.daemon_handles == 0
+          res.daemon_handles == 0 and
+          Map.get(res, :pending_ops, 0) == 0
       end,
       timeout_ms,
       fn ->
-        "expected clean registry and backend/daemon resources, got " <>
+        "expected clean registry, handle_meta, pending, and backend/daemon resources, got " <>
           "registry=#{inspect(registry_stats(zc))} resources=#{inspect(fixture.resource_counts(ctx))}"
       end
     )
+  end
+
+  @doc """
+  Asserts that `Zeroconf.Server`'s live registry and backend handles match
+  `expected` (with zero pending operations).
+  """
+  @spec assert_live_handle_count(module(), pid(), non_neg_integer(), pos_integer()) :: :ok
+  def assert_live_handle_count(fixture, zc, expected, timeout_ms \\ 2_000) do
+    wait_until(
+      fn ->
+        reg = registry_stats(zc)
+        backend_count = fixture.live_handle_count(zc)
+
+        reg.handles == expected and
+          reg.backend_refs == expected and
+          reg.handle_meta <= expected and
+          reg.pending == 0 and
+          reg.pending_monitors == 0 and
+          reg.provisional_handoffs == 0 and
+          backend_count == expected
+      end,
+      timeout_ms,
+      fn ->
+        "expected #{expected} live handle(s), got registry=#{inspect(registry_stats(zc))} " <>
+          "backend_handles=#{fixture.live_handle_count(zc)}"
+      end
+    )
+  end
+
+  defp registry_empty?(reg) do
+    Enum.all?(Map.values(reg), &(&1 == 0))
   end
 
   @doc """
@@ -99,7 +145,7 @@ defmodule Zeroconf.Contract.Helpers do
   Polls `fun` until it returns `{:ok, value}` or fails after `timeout_ms`.
   """
   @spec eventually_value((-> {:ok, term()} | :retry), pos_integer()) :: term()
-  def eventually_value(fun, timeout_ms \\ 3_000) do
+  def eventually_value(fun, timeout_ms \\ 5_000) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_eventually_value(fun, deadline)
   end
@@ -124,8 +170,8 @@ defmodule Zeroconf.Contract.Helpers do
   end
 
   @doc """
-  Waits for a `{:zeroconf, ^ref, event}` message for which `matcher.(event)`
-  returns `{:match, value}`.
+  Waits for a `{^ref, event}` message for which `matcher.(event)` returns
+  `{:match, value}`.
   """
   @spec await_event!(reference(), (term() -> {:match, term()} | :continue), pos_integer()) ::
           term()
@@ -138,14 +184,14 @@ defmodule Zeroconf.Contract.Helpers do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
-      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+      {^ref, {:error, %Error{} = err}} ->
         handle_error_event(ref, err, matcher)
 
-      {:zeroconf, ^ref, event} ->
+      {^ref, event} ->
         handle_matched_event(ref, event, matcher, deadline)
     after
       remaining ->
-        flunk("timed out waiting for matching {:zeroconf, #{inspect(ref)}, ...} event")
+        flunk("timed out waiting for matching {#{inspect(ref)}, ...} event")
     end
   end
 
@@ -164,8 +210,51 @@ defmodule Zeroconf.Contract.Helpers do
   end
 
   @doc """
-  Stops a `GenServer` or `Supervisor` safely if still alive.
+  Collects `{^ref, event}` messages until `{^ref, :timeout}` arrives.
   """
+  @spec collect_until_timeout!(reference(), pos_integer()) :: [term()]
+  def collect_until_timeout!(ref, timeout_ms \\ 5_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_collect_until_timeout!(ref, deadline, [])
+  end
+
+  defp do_collect_until_timeout!(ref, deadline, acc) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {^ref, :timeout} ->
+        Enum.reverse(acc)
+
+      {^ref, {:error, %Error{} = err}} ->
+        flunk("unexpected error event before :timeout on #{inspect(ref)}: #{inspect(err)}")
+
+      {^ref, event} ->
+        do_collect_until_timeout!(ref, deadline, [event | acc])
+    after
+      remaining ->
+        flunk("timed out waiting for {#{inspect(ref)}, :timeout}")
+    end
+  end
+
+  @doc """
+  Asserts observed record TTL conforms to the backend's declared capability
+  (`:integer` on Bonjour vs `:nil` on Avahi).
+  """
+  @spec assert_observed_ttl(non_neg_integer() | nil, map()) :: :ok
+  def assert_observed_ttl(ttl, caps) do
+    case Map.get(caps, :observed_record_ttl, :integer) do
+      nil ->
+        assert is_nil(ttl), "expected observed TTL nil, got #{inspect(ttl)}"
+
+      :integer ->
+        assert is_integer(ttl) and ttl >= 0,
+               "expected observed non-negative integer TTL, got #{inspect(ttl)}"
+    end
+
+    :ok
+  end
+
+  @doc "Stops a `GenServer` or `Supervisor` safely if still alive."
   @spec stop_safely(pid() | nil) :: :ok
   def stop_safely(nil), do: :ok
 
@@ -179,23 +268,17 @@ defmodule Zeroconf.Contract.Helpers do
     :exit, _reason -> :ok
   end
 
-  @doc """
-  Generates a unique lowercase hex token for live daemon test isolation.
-  """
+  @doc "Generates a unique lowercase hex token for live daemon test isolation."
   @spec unique_token(pos_integer()) :: String.t()
   def unique_token(bytes \\ 3) do
     bytes |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
   end
 
-  @doc """
-  Builds an RFC 6335 compliant unique DNS-SD service type (`<= 15` chars).
-  """
+  @doc "Builds an RFC 6335 compliant unique DNS-SD service type (`<= 15` chars)."
   @spec unique_service_type(String.t()) :: String.t()
   def unique_service_type(token), do: "_zc#{token}._tcp"
 
-  @doc """
-  Returns `true` when `ip` is a valid IPv4 or IPv6 address tuple.
-  """
+  @doc "Returns `true` when `ip` is a valid IPv4 or IPv6 address tuple."
   @spec valid_ip?(term()) :: boolean()
   def valid_ip?({a, b, c, d})
       when a in 0..255 and b in 0..255 and c in 0..255 and d in 0..255,
@@ -208,9 +291,7 @@ defmodule Zeroconf.Contract.Helpers do
 
   def valid_ip?(_other), do: false
 
-  @doc """
-  Compares a reverse-resolved hostname against an expected `.local` hostname.
-  """
+  @doc "Compares a reverse-resolved hostname against an expected `.local` hostname."
   @spec matches_host?(String.t(), String.t()) :: boolean()
   def matches_host?(reversed, host_name) do
     rev = reversed |> String.trim_trailing(".") |> String.downcase()

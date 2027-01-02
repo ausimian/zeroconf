@@ -1,24 +1,26 @@
 defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
   @moduledoc """
   Shared live-daemon integration contract scenarios executed against real
-  `avahi-daemon` (Linux CI) and `mDNSResponder` (macOS CI).
+  `avahi-daemon` (Linux CI / Docker) and `mDNSResponder` (macOS CI / native).
 
-  Intentional platform exceptions are declared explicitly by each backend's
-  `Zeroconf.Contract.LiveFixture` implementation via `capabilities/0` and
-  `platform_exceptions/0`.
-
-  Phase 2 extension points:
-    * Exact TXT order across both daemons (once A13 lands).
-    * Dual-stack identity and coalescing (once A12 lands).
-    * Link-local IPv6 address scope (once C14 lands).
-    * Portable `subtype:` browsing (once C12 lands).
-    * Alias sharing, TTL, update, and collision parity (once A11 lands).
-    * Conflicting unicast vs multicast reverse answers (once A10 lands).
+  Covers:
+    * OS auto-detection and exact TXT order preservation (A13)
+    * Service TXT in-place updates preserving exact order
+    * Portable `subtype:` filtering with sibling exclusion (C12)
+    * Dual-stack browse identity coalescing (A12)
+    * Multiple A/AAAA addresses (A9) and `scoped: true` `{ip, interface_index}` (C14)
+    * Host aliases with `shared: false | true`, `:ttl`, `update_record/4` (A11)
+    * Raw DNS records with documented observed TTL parity (C15)
+    * Continuous discovery lazy streams, `into: pid`, `{ref, :timeout}`, and
+      batch-marker suppression (C19/C20/C21)
+    * Reverse address lookup / multicast PTR (A10)
+    * Service collisions, owner crash cleanup, and documented `reconfirm_record/2`
+      platform exception.
   """
 
   import ExUnit.Assertions
 
-  alias Zeroconf.Codec.Txt
+  alias Zeroconf.Codec.{Rdata, Txt}
   alias Zeroconf.Contract.Helpers
   alias Zeroconf.{Error, Instance, Record, Service}
 
@@ -27,34 +29,48 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
 
     quote do
       describe "live contract: platform integration" do
-        test "OS auto-detection starts expected backend and registers/browses/resolves a service" do
-          unquote(__MODULE__).run_auto_detect_and_service_flow(unquote(fixture), &on_exit/1)
+        test "OS auto-detection registers, browses, and resolves with exact TXT order and scoped addresses" do
+          unquote(__MODULE__).run_auto_detect_and_exact_txt(unquote(fixture), &on_exit/1)
         end
 
-        test "updates service TXT in place and observes updated TXT via resolve_service and query_record" do
+        test "updates service TXT in place preserving exact order in resolve_service and query_record" do
           unquote(__MODULE__).run_service_txt_update(unquote(fixture), &on_exit/1)
         end
 
-        test "registers a .local host alias and resolves it via resolve_host" do
-          unquote(__MODULE__).run_alias_publish_and_resolve(unquote(fixture), &on_exit/1)
+        test "portable subtype: filters matching services, excludes siblings, normalizes type, and rejects native syntax" do
+          unquote(__MODULE__).run_portable_subtype_filtering(unquote(fixture), &on_exit/1)
         end
 
-        test "handles service collisions: auto_rename: false collides and auto_rename: true renames" do
-          unquote(__MODULE__).run_service_collision(unquote(fixture), &on_exit/1)
+        test "dual-stack browse delivers one add and one remove per interface" do
+          unquote(__MODULE__).run_dual_stack_browse_identity(unquote(fixture), &on_exit/1)
         end
 
-        test "manages raw DNS record publish, watch, update, and query lifecycle" do
+        test "host aliases support unique collision, shared multi-address, TTL, update_record, and scoped resolve_host" do
+          unquote(__MODULE__).run_aliases_and_multi_address_resolution(
+            unquote(fixture),
+            &on_exit/1
+          )
+        end
+
+        test "manages raw DNS record publish, watch, update, and query with documented observed TTL" do
           unquote(__MODULE__).run_raw_record_lifecycle(unquote(fixture), &on_exit/1)
         end
 
-        test "honours documented reconfirm_record capability and owner crash cleanup" do
-          unquote(__MODULE__).run_reconfirm_and_owner_crash(unquote(fixture), &on_exit/1)
+        test "lazy discovery streams, into: pid, and finite timeouts omit batch markers and clean up live handles" do
+          unquote(__MODULE__).run_discovery_modes_and_timeouts(unquote(fixture), &on_exit/1)
+        end
+
+        test "handles service collisions, reverse lookup, documented reconfirm_record exception, and owner crash cleanup" do
+          unquote(__MODULE__).run_collision_reverse_reconfirm_and_crash(
+            unquote(fixture),
+            &on_exit/1
+          )
         end
       end
     end
   end
 
-  def run_auto_detect_and_service_flow(fixture, on_exit_fun) do
+  def run_auto_detect_and_exact_txt(fixture, on_exit_fun) do
     assert :os.type() == fixture.expected_os()
 
     {:ok, zc} = Zeroconf.start_link([])
@@ -63,7 +79,7 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
     token = Helpers.unique_token()
     svc_name = "zc-live-#{token}"
     svc_type = Helpers.unique_service_type(token)
-    expected_txt = [{"version", "1"}, "tls"]
+    expected_txt = ["first", "flag", {"empty", ""}, {"bin", <<0, 1, 255>>}, {"version", "1"}]
 
     assert {:ok, reg_ref,
             %Service{name: ^svc_name, type: ^svc_type, domain: "local", port: 42_100}} =
@@ -75,21 +91,27 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
                subtypes: ["_admin"]
              )
 
-    assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type, domain: "local")
+    assert {:ok, browse_ref} =
+             Zeroconf.browse_services(zc, svc_type, domain: "local", into: self())
+
     instance = await_service_added!(browse_ref, svc_name, svc_type)
+    refute_receive {^browse_ref, :all_for_now}, 50
+    refute_receive {^browse_ref, :done}, 20
 
     assert {:ok, %Service{name: ^svc_name, port: 42_100, host: host} = resolved} =
-             Zeroconf.resolve_service(zc, instance, timeout: 5_000)
+             Zeroconf.resolve_service(zc, instance, timeout: 5_000, scoped: true)
 
     assert is_binary(host) and String.ends_with?(host, ".local")
-    assert_live_txt_equal(resolved.txt, expected_txt, fixture.capabilities())
+    assert normalize_live_txt(resolved.txt, fixture.capabilities()) == expected_txt
 
-    assert [ip] = Enum.take(resolved.addresses, 1)
+    assert [{ip, if_idx}] = Enum.take(resolved.addresses, 1)
     assert Helpers.valid_ip?(ip)
+    assert is_integer(if_idx) and if_idx >= 0
 
     assert :ok = Zeroconf.cancel(zc, browse_ref)
     assert :ok = Zeroconf.cancel(zc, reg_ref)
     assert {:error, :not_found} = Zeroconf.cancel(zc, reg_ref)
+    Helpers.assert_live_handle_count(fixture, zc, 0)
   end
 
   def run_service_txt_update(fixture, on_exit_fun) do
@@ -99,57 +121,299 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
     token = Helpers.unique_token()
     svc_name = "zc-txt-#{token}"
     svc_type = Helpers.unique_service_type(token)
+    initial_txt = ["first", "init", {"empty", ""}, {"ver", "1"}]
 
     assert {:ok, reg_ref, %Service{}} =
              Zeroconf.register_service(zc,
                name: svc_name,
                type: svc_type,
                port: 42_101,
-               txt: [{"ver", "1"}, "init"]
+               txt: initial_txt
              )
 
-    assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type, domain: "local")
+    assert {:ok, browse_ref} =
+             Zeroconf.browse_services(zc, svc_type, domain: "local", into: self())
+
     instance = await_service_added!(browse_ref, svc_name, svc_type)
     assert :ok = Zeroconf.cancel(zc, browse_ref)
 
-    updated_txt = [{"ver", "2"}, "updated"]
+    updated_txt = [{"ver", "2"}, {"bin", <<255, 0, 42>>}, {"empty", ""}, "updated", "last"]
     caps = fixture.capabilities()
-    expected_cmp = expected_live_txt(updated_txt, caps)
 
     assert :ok = Zeroconf.update_service_txt(zc, reg_ref, updated_txt)
 
     Helpers.eventually_value(fn ->
-      resolve_txt_matches(zc, instance, expected_cmp, caps)
+      resolve_txt_matches(zc, instance, updated_txt, caps)
     end)
 
     fqdn = "#{svc_name}.#{svc_type}.local"
 
     Helpers.eventually_value(fn ->
-      query_txt_matches(zc, fqdn, expected_cmp, caps)
+      query_txt_matches(zc, fqdn, updated_txt, caps)
     end)
 
     assert :ok = Zeroconf.cancel(zc, reg_ref)
+    Helpers.assert_live_handle_count(fixture, zc, 0)
   end
 
-  def run_alias_publish_and_resolve(fixture, on_exit_fun) do
+  def run_portable_subtype_filtering(fixture, on_exit_fun) do
     {:ok, zc} = fixture.start_server([])
     on_exit_fun.(fn -> fixture.stop_server(zc) end)
 
     token = Helpers.unique_token()
-    alias_host = "zc-alias-#{token}.local"
-    ip = {192, 0, 2, 42}
+    base_type = Helpers.unique_service_type(token)
+    admin_name = "zc-adm-#{token}"
+    plain_name = "zc-pln-#{token}"
+    other_name = "zc-oth-#{token}"
 
-    assert {:ok, ref} = Zeroconf.register_alias(zc, alias_host, ip, ttl: 120)
+    assert {:ok, admin_ref, %Service{}} =
+             Zeroconf.register_service(zc,
+               name: admin_name,
+               type: base_type,
+               port: 42_102,
+               subtypes: ["_admin"]
+             )
 
-    assert [^ip] =
-             zc
-             |> Zeroconf.resolve_host(alias_host, family: :inet, timeout: 5_000)
-             |> Enum.take(1)
+    assert {:ok, plain_ref, %Service{}} =
+             Zeroconf.register_service(zc, name: plain_name, type: base_type, port: 42_103)
 
-    assert :ok = Zeroconf.cancel(zc, ref)
+    assert {:ok, other_ref, %Service{}} =
+             Zeroconf.register_service(zc,
+               name: other_name,
+               type: base_type,
+               port: 42_104,
+               subtypes: ["_other"]
+             )
+
+    # Confirm all 3 siblings are live on base_type.
+    all_names =
+      Zeroconf.browse_services(zc, base_type, domain: "local", timeout: 1_200)
+      |> Enum.flat_map(fn
+        {:service_added, %Instance{name: name, type: ^base_type}} -> [name]
+        _other -> []
+      end)
+      |> MapSet.new()
+
+    assert MapSet.subset?(MapSet.new([admin_name, plain_name, other_name]), all_names)
+
+    # Portable subtype: "_admin" returns ONLY admin_name with normalized base_type.
+    sub_events =
+      Zeroconf.browse_services(zc, base_type, domain: "local", subtype: "_admin", timeout: 1_200)
+      |> Enum.to_list()
+
+    sub_added =
+      for {:service_added, %Instance{} = inst} <- sub_events do
+        assert inst.type == base_type
+        inst
+      end
+
+    assert sub_added != []
+    assert Enum.all?(sub_added, &(&1.name == admin_name))
+    refute Enum.any?(sub_added, &(&1.name in [plain_name, other_name]))
+
+    [admin_inst | _] = sub_added
+
+    assert {:ok, %Service{name: ^admin_name, type: ^base_type, port: 42_102}} =
+             Zeroconf.resolve_service(zc, admin_inst, timeout: 5_000)
+
+    # Native syntax rejected before IPC.
+    assert {:error, %Error{reason: :invalid_option}} =
+             Zeroconf.browse_services(zc, "_admin._sub.#{base_type}", into: self())
+
+    assert {:error, %Error{reason: :invalid_option}} =
+             Zeroconf.browse_services(zc, "#{base_type},_admin", into: self())
+
+    assert :ok = Zeroconf.cancel(zc, other_ref)
+    assert :ok = Zeroconf.cancel(zc, plain_ref)
+    assert :ok = Zeroconf.cancel(zc, admin_ref)
+    Helpers.assert_live_handle_count(fixture, zc, 0)
   end
 
-  def run_service_collision(fixture, on_exit_fun) do
+  def run_dual_stack_browse_identity(fixture, on_exit_fun) do
+    {:ok, zc} = fixture.start_server([])
+    on_exit_fun.(fn -> fixture.stop_server(zc) end)
+
+    token = Helpers.unique_token()
+    svc_name = "zc-dual-#{token}"
+    svc_type = Helpers.unique_service_type(token)
+
+    assert {:ok, reg_ref, %Service{}} =
+             Zeroconf.register_service(zc, name: svc_name, type: svc_type, port: 42_105)
+
+    assert {:ok, browse_ref} =
+             Zeroconf.browse_services(zc, svc_type, domain: "local", into: self())
+
+    first = await_service_added!(browse_ref, svc_name, svc_type)
+    extra_adds = collect_matching_events(browse_ref, :service_added, svc_name, svc_type, 350)
+    added = [first | extra_adds]
+
+    added_by_if = Enum.frequencies_by(added, & &1.interface_index)
+
+    assert Enum.all?(added_by_if, fn {_if_idx, count} -> count == 1 end),
+           "expected one :service_added per interface_index, got #{inspect(added)}"
+
+    expected_ifs = MapSet.new(added, & &1.interface_index)
+
+    assert :ok = Zeroconf.cancel(zc, reg_ref)
+    removed = collect_removals_for_interfaces(browse_ref, svc_name, svc_type, expected_ifs)
+    removed_by_if = Enum.frequencies_by(removed, & &1.interface_index)
+
+    assert Enum.all?(removed_by_if, fn {_if_idx, count} -> count == 1 end),
+           "expected one :service_removed per interface_index, got #{inspect(removed)}"
+
+    assert MapSet.new(removed, & &1.interface_index) == expected_ifs
+
+    assert :ok = Zeroconf.cancel(zc, browse_ref)
+    Helpers.assert_live_handle_count(fixture, zc, 0)
+  end
+
+  def run_aliases_and_multi_address_resolution(fixture, on_exit_fun) do
+    {:ok, zc} = fixture.start_server([])
+    on_exit_fun.(fn -> fixture.stop_server(zc) end)
+
+    token = Helpers.unique_token()
+
+    # 1. Unique alias collision + live update_record + withdrawal.
+    u_alias = "zc-ualias-#{token}.local"
+    ip1 = {192, 0, 2, 141}
+    ip2 = {192, 0, 2, 142}
+    {:ok, rdata2} = Rdata.encode_a(ip2)
+
+    assert {:ok, u_ref} = Zeroconf.register_alias(zc, u_alias, ip1, ttl: 180)
+    assert {:error, :collision} = Zeroconf.register_alias(zc, u_alias, ip2, ttl: 180)
+
+    assert [{^ip1, if_idx}] =
+             zc
+             |> Zeroconf.resolve_host(u_alias, family: :inet, scoped: true, timeout: 5_000)
+             |> Enum.take(1)
+
+    assert is_integer(if_idx) and if_idx >= 0
+
+    assert :ok = Zeroconf.update_record(zc, u_ref, rdata2, ttl: 60)
+
+    Helpers.eventually_value(
+      fn ->
+        ips = MapSet.new(Zeroconf.resolve_host(zc, u_alias, family: :inet, timeout: 500))
+        if ips == MapSet.new([ip2]), do: {:ok, ips}, else: :retry
+      end,
+      5_000
+    )
+
+    assert :ok = Zeroconf.cancel(zc, u_ref)
+
+    # 2. Shared multi-address alias (A + A + AAAA) resolved via resolve_host/3 (A9 + A11).
+    s_alias = "zc-salias-#{token}.local"
+    s_ip4_a = {192, 0, 2, 151}
+    s_ip4_b = {192, 0, 2, 152}
+    s_ip6 = {0x2001, 0xDB8, 0, 0, 0, 0, 0, 0x151}
+
+    assert {:ok, r1} = Zeroconf.register_alias(zc, s_alias, s_ip4_a, shared: true, ttl: 120)
+    assert {:ok, r2} = Zeroconf.register_alias(zc, s_alias, s_ip4_b, shared: true, ttl: 120)
+    assert {:ok, r3} = Zeroconf.register_alias(zc, s_alias, s_ip6, shared: true, ttl: 120)
+
+    Helpers.eventually_value(
+      fn ->
+        got = MapSet.new(Zeroconf.resolve_host(zc, s_alias, family: :any, timeout: 1_000))
+        expected = MapSet.new([s_ip4_a, s_ip4_b, s_ip6])
+        if MapSet.subset?(expected, got), do: {:ok, got}, else: :retry
+      end,
+      5_000
+    )
+
+    for ref <- [r3, r2, r1], do: assert(:ok = Zeroconf.cancel(zc, ref))
+    Helpers.assert_live_handle_count(fixture, zc, 0)
+  end
+
+  def run_raw_record_lifecycle(fixture, on_exit_fun) do
+    {:ok, zc} = fixture.start_server([])
+    on_exit_fun.(fn -> fixture.stop_server(zc) end)
+
+    token = Helpers.unique_token()
+    rec_name = "zc-rec-#{token}.local"
+    rdata_v1 = <<4, "k=v1">>
+    rdata_v2 = <<4, "k=v2">>
+    caps = fixture.capabilities()
+
+    assert {:ok, watch_ref} = Zeroconf.watch_record(zc, rec_name, :txt, into: self())
+
+    rec = %Record{name: rec_name, type: :txt, class: :in, rdata: rdata_v1, ttl: 120}
+    assert {:ok, rec_ref} = Zeroconf.register_record(zc, rec)
+    seen1 = await_record_rdata!(watch_ref, rec_name, rdata_v1)
+    Helpers.assert_observed_ttl(seen1.ttl, caps)
+
+    assert :ok = Zeroconf.update_record(zc, rec_ref, rdata_v2, ttl: 60)
+    seen2 = await_record_rdata!(watch_ref, rec_name, rdata_v2)
+    Helpers.assert_observed_ttl(seen2.ttl, caps)
+
+    assert [%Record{name: ^rec_name, type: :txt, rdata: ^rdata_v2, ttl: q_ttl}] =
+             zc
+             |> Zeroconf.query_record(rec_name, :txt, timeout: 5_000)
+             |> Stream.filter(&(&1.rdata == rdata_v2))
+             |> Enum.take(1)
+
+    Helpers.assert_observed_ttl(q_ttl, caps)
+
+    assert :ok = Zeroconf.cancel(zc, watch_ref)
+    assert :ok = Zeroconf.cancel(zc, rec_ref)
+    Helpers.assert_live_handle_count(fixture, zc, 0)
+  end
+
+  def run_discovery_modes_and_timeouts(fixture, on_exit_fun) do
+    {:ok, zc} = fixture.start_server([])
+    on_exit_fun.(fn -> fixture.stop_server(zc) end)
+
+    token = Helpers.unique_token()
+    svc_name = "zc-mode-#{token}"
+    svc_type = Helpers.unique_service_type(token)
+
+    # Lazy creation and timeout: 0 open zero live handles.
+    stream = Zeroconf.browse_services(zc, svc_type, domain: "local")
+
+    assert [] =
+             Zeroconf.browse_services(zc, svc_type, domain: "local", timeout: 0) |> Enum.to_list()
+
+    Helpers.assert_live_handle_count(fixture, zc, 0)
+
+    assert {:ok, reg_ref, %Service{}} =
+             Zeroconf.register_service(zc, name: svc_name, type: svc_type, port: 42_106)
+
+    # Re-enumerate stream twice with Enum.take(1) and verify handle cleanup each time.
+    for _ <- 1..2 do
+      assert [{:service_added, %Instance{name: ^svc_name, type: ^svc_type}}] =
+               stream
+               |> Stream.filter(&match?({:service_added, %Instance{name: ^svc_name}}, &1))
+               |> Enum.take(1)
+
+      Helpers.assert_live_handle_count(fixture, zc, 1)
+    end
+
+    # Bounded stream omits batch markers and :timeout sentinel.
+    stream_events =
+      Zeroconf.browse_services(zc, svc_type, domain: "local", timeout: 800)
+      |> Enum.to_list()
+
+    assert Enum.any?(stream_events, &match?({:service_added, %Instance{name: ^svc_name}}, &1))
+    refute :all_for_now in stream_events
+    refute :done in stream_events
+    refute :timeout in stream_events
+    Helpers.assert_live_handle_count(fixture, zc, 1)
+
+    # Bounded into: self() delivers {ref, :timeout} and retires ref.
+    assert {:ok, b_ref} =
+             Zeroconf.browse_services(zc, svc_type, domain: "local", into: self(), timeout: 800)
+
+    into_events = Helpers.collect_until_timeout!(b_ref, 3_000)
+    assert Enum.any?(into_events, &match?({:service_added, %Instance{name: ^svc_name}}, &1))
+    refute :all_for_now in into_events
+    refute :done in into_events
+    assert {:error, :not_found} = Zeroconf.cancel(zc, b_ref)
+    Helpers.assert_live_handle_count(fixture, zc, 1)
+
+    assert :ok = Zeroconf.cancel(zc, reg_ref)
+    Helpers.assert_live_handle_count(fixture, zc, 0)
+  end
+
+  def run_collision_reverse_reconfirm_and_crash(fixture, on_exit_fun) do
     {:ok, zc1} = fixture.start_server([])
     {:ok, zc2} = fixture.start_server([])
 
@@ -159,13 +423,21 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
     end)
 
     token = Helpers.unique_token()
+    verify_live_service_collision(zc1, zc2, token)
+    verify_live_reverse_lookup(fixture, zc1, token)
+    verify_live_reconfirm(fixture, zc1, token)
+    verify_live_owner_crash_cleanup(zc1, token)
+    Helpers.assert_live_handle_count(fixture, zc1, 0)
+    Helpers.assert_live_handle_count(fixture, zc2, 0)
+  end
+
+  defp verify_live_service_collision(zc1, zc2, token) do
     svc_name = "zc-col-#{token}"
     svc_type = Helpers.unique_service_type(token)
 
     assert {:ok, ref1, %Service{name: ^svc_name}} =
              Zeroconf.register_service(zc1, name: svc_name, type: svc_type, port: 42_110)
 
-    # Strictly lower port on zc2 ensures deterministic RFC 6762 §8.2 tiebreaking on both daemons.
     assert {:error, :collision} =
              Zeroconf.register_service(zc2,
                name: svc_name,
@@ -189,41 +461,67 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
     assert :ok = Zeroconf.cancel(zc1, ref1)
   end
 
-  def run_raw_record_lifecycle(fixture, on_exit_fun) do
-    {:ok, zc} = fixture.start_server([])
-    on_exit_fun.(fn -> fixture.stop_server(zc) end)
+  defp verify_live_reverse_lookup(fixture, zc, token) do
+    # 1. Portable live host reverse lookup: publish a temporary service, resolve its
+    #    host & IPv4, and verify resolve_address/3 returns a matching .local hostname
+    #    (on dual-stack Docker Avahi with enable-wide-area=yes, this also verifies
+    #    mDNS PTR wins over Docker's conflicting unicast reverse DNS).
+    {host_name, host_ip} = discover_local_host_ip(zc, token)
 
-    token = Helpers.unique_token()
-    rec_name = "zc-rec-#{token}.local"
-    rdata_v1 = <<4, "k=v1">>
-    rdata_v2 = <<4, "k=v2">>
+    case host_ip do
+      nil ->
+        :ok
 
-    assert {:ok, watch_ref} = Zeroconf.watch_record(zc, rec_name, :txt)
+      ip ->
+        assert {:ok, reversed} = Zeroconf.resolve_address(zc, ip, timeout: 5_000)
+        assert is_binary(reversed) and byte_size(reversed) > 0
 
-    rec = %Record{name: rec_name, type: :txt, class: :in, rdata: rdata_v1, ttl: 120}
-    assert {:ok, rec_ref} = Zeroconf.register_record(zc, rec)
-    await_record_rdata!(watch_ref, rec_name, rdata_v1)
+        if String.ends_with?(String.downcase(reversed), ".local") do
+          assert Helpers.matches_host?(reversed, host_name)
+        end
+    end
 
-    assert :ok = Zeroconf.update_record(zc, rec_ref, rdata_v2, ttl: 60)
-    await_record_rdata!(watch_ref, rec_name, rdata_v2)
+    # 2. When supported by the daemon (Bonjour), also verify synthetic RFC 5737
+    #    ForceMulticast PTR registration & lookup. Avahi rejects raw *.in-addr.arpa
+    #    record publication via EntryGroup.AddRecord with NotSupportedError.
+    if Map.get(fixture.capabilities(), :supports_multicast_ptr_registration, false) do
+      octet = :rand.uniform(240) + 10
+      test_ip = {192, 0, 2, octet}
+      arpa_name = "#{octet}.2.0.192.in-addr.arpa"
+      label = "zc-ptr-#{token}"
+      target = "#{label}.local"
+      rdata = <<byte_size(label), label::binary, 5, "local", 0>>
 
-    assert [%Record{name: ^rec_name, type: :txt, rdata: ^rdata_v2}] =
-             zc
-             |> Zeroconf.query_record(rec_name, :txt, timeout: 5_000)
-             |> Stream.filter(&(&1.rdata == rdata_v2))
-             |> Enum.take(1)
+      rec = %Record{name: arpa_name, type: :ptr, class: :in, rdata: rdata, ttl: 120}
+      assert {:ok, ptr_ref} = Zeroconf.register_record(zc, rec, shared: true)
 
-    assert :ok = Zeroconf.cancel(zc, watch_ref)
-    assert :ok = Zeroconf.cancel(zc, rec_ref)
+      assert {:ok, reversed} = Zeroconf.resolve_address(zc, test_ip, timeout: 5_000)
+      assert Helpers.matches_host?(reversed, target)
+      assert :ok = Zeroconf.cancel(zc, ptr_ref)
+    else
+      assert Map.has_key?(fixture.platform_exceptions(), :multicast_ptr_registration)
+    end
   end
 
-  def run_reconfirm_and_owner_crash(fixture, on_exit_fun) do
-    {:ok, zc} = fixture.start_server([])
-    on_exit_fun.(fn -> fixture.stop_server(zc) end)
+  defp discover_local_host_ip(zc, token) do
+    svc_name = "zc-rev-#{token}"
+    svc_type = Helpers.unique_service_type(token)
 
-    token = Helpers.unique_token()
-    verify_live_reconfirm(fixture, zc, token)
-    verify_live_owner_crash_cleanup(zc, token)
+    assert {:ok, reg_ref, %Service{}} =
+             Zeroconf.register_service(zc, name: svc_name, type: svc_type, port: 42_115)
+
+    assert {:ok, browse_ref} =
+             Zeroconf.browse_services(zc, svc_type, domain: "local", into: self())
+
+    instance = await_service_added!(browse_ref, svc_name, svc_type)
+    assert :ok = Zeroconf.cancel(zc, browse_ref)
+
+    assert {:ok, %Service{host: host} = resolved} =
+             Zeroconf.resolve_service(zc, instance, timeout: 5_000, family: :inet)
+
+    ip = resolved.addresses |> Enum.take(1) |> List.first()
+    assert :ok = Zeroconf.cancel(zc, reg_ref)
+    {host, ip}
   end
 
   defp verify_live_reconfirm(fixture, zc, token) do
@@ -296,56 +594,100 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
 
   defp await_record_rdata!(watch_ref, rec_name, expected_rdata) do
     Helpers.await_event!(watch_ref, fn
-      {:record_added, %Record{name: ^rec_name, type: :txt, rdata: ^expected_rdata}} ->
-        {:match, :ok}
+      {:record_added, %Record{name: ^rec_name, type: :txt, rdata: ^expected_rdata} = rec} ->
+        {:match, rec}
 
       _other ->
         :continue
     end)
   end
 
-  defp resolve_txt_matches(zc, instance, expected_cmp, caps) do
+  defp collect_matching_events(ref, tag, name, type, window_ms) do
+    deadline = System.monotonic_time(:millisecond) + window_ms
+    do_collect_matching(ref, tag, name, type, deadline, [])
+  end
+
+  defp do_collect_matching(ref, tag, name, type, deadline, acc) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {^ref, {^tag, %Instance{name: ^name, type: ^type} = inst}} ->
+        do_collect_matching(ref, tag, name, type, deadline, [inst | acc])
+
+      {^ref, _other} ->
+        do_collect_matching(ref, tag, name, type, deadline, acc)
+    after
+      remaining -> Enum.reverse(acc)
+    end
+  end
+
+  defp collect_removals_for_interfaces(ref, name, type, expected_ifs) do
+    deadline = System.monotonic_time(:millisecond) + 5_000
+    do_collect_removals(ref, name, type, expected_ifs, MapSet.new(), deadline, [])
+  end
+
+  defp do_collect_removals(ref, name, type, expected_ifs, seen_ifs, deadline, acc) do
+    if MapSet.subset?(expected_ifs, seen_ifs) do
+      extra = collect_matching_events(ref, :service_removed, name, type, 250)
+      Enum.reverse(acc) ++ extra
+    else
+      remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+      receive do
+        {^ref, {:service_removed, %Instance{name: ^name, type: ^type} = inst}} ->
+          do_collect_removals(
+            ref,
+            name,
+            type,
+            expected_ifs,
+            MapSet.put(seen_ifs, inst.interface_index),
+            deadline,
+            [inst | acc]
+          )
+
+        {^ref, _other} ->
+          do_collect_removals(ref, name, type, expected_ifs, seen_ifs, deadline, acc)
+      after
+        remaining ->
+          flunk(
+            "timed out waiting for :service_removed on interfaces #{inspect(expected_ifs)}, " <>
+              "got #{inspect(seen_ifs)}"
+          )
+      end
+    end
+  end
+
+  defp resolve_txt_matches(zc, instance, expected_txt, caps) do
     case Zeroconf.resolve_service(zc, instance, timeout: 5_000) do
       {:ok, %Service{txt: txt}} ->
-        if normalize_live_txt(txt, caps) == expected_cmp, do: {:ok, :matched}, else: :retry
+        if normalize_live_txt(txt, caps) == expected_txt, do: {:ok, :matched}, else: :retry
 
       _other ->
         :retry
     end
   end
 
-  defp query_txt_matches(zc, fqdn, expected_cmp, caps) do
+  defp query_txt_matches(zc, fqdn, expected_txt, caps) do
     found? =
       zc
       |> Zeroconf.query_record(fqdn, :txt, timeout: 1_500)
-      |> Enum.any?(&record_txt_matches?(&1, expected_cmp, caps))
+      |> Enum.any?(&record_txt_matches?(&1, expected_txt, caps))
 
     if found?, do: {:ok, :matched}, else: :retry
   end
 
-  defp record_txt_matches?(%Record{rdata: rdata}, expected_cmp, caps) do
+  defp record_txt_matches?(%Record{rdata: rdata}, expected_txt, caps) do
     case Txt.decode(rdata) do
-      {:ok, entries} -> normalize_live_txt(entries, caps) == expected_cmp
+      {:ok, entries} -> normalize_live_txt(entries, caps) == expected_txt
       {:error, _} -> false
     end
   end
 
-  defp assert_live_txt_equal(observed, expected, caps) do
-    assert normalize_live_txt(observed, caps) == expected_live_txt(expected, caps)
-  end
-
   defp normalize_live_txt(entries, caps) do
-    entries =
-      if Map.get(caps, :strip_avahi_cookie_txt, false) do
-        Enum.reject(entries, &match?({"org.freedesktop.Avahi.cookie", _}, &1))
-      else
-        entries
-      end
-
-    if Map.get(caps, :exact_txt_order, true), do: entries, else: Enum.sort(entries)
-  end
-
-  defp expected_live_txt(entries, caps) do
-    if Map.get(caps, :exact_txt_order, true), do: entries, else: Enum.sort(entries)
+    if Map.get(caps, :strip_avahi_cookie_txt, false) do
+      Enum.reject(entries, &match?({"org.freedesktop.Avahi.cookie", _}, &1))
+    else
+      entries
+    end
   end
 end

@@ -60,10 +60,36 @@ defmodule Zeroconf.Contract.MockBackend do
   alias Zeroconf.Contract.MockDaemon
   alias Zeroconf.{Error, Instance, Record, Service}
 
+  @allowed_opts [:daemon]
+
   @impl Zeroconf.Backend
   def init(opts) do
-    daemon = Keyword.fetch!(opts, :daemon)
-    {:ok, %{daemon: daemon, active: MapSet.new()}}
+    with :ok <- validate_init_opts(opts, %{}) do
+      daemon = Keyword.fetch!(opts, :daemon)
+
+      {:ok,
+       %{
+         daemon: daemon,
+         active: MapSet.new(),
+         services: %{},
+         pending: %{}
+       }}
+    end
+  end
+
+  defp validate_init_opts([], _seen), do: :ok
+
+  defp validate_init_opts([{k, _v} | rest], seen) do
+    cond do
+      k not in @allowed_opts ->
+        {:error, Error.new(:invalid_option, {:unknown_option, k})}
+
+      Map.has_key?(seen, k) ->
+        {:error, Error.new(:invalid_option, {:duplicate_option, k})}
+
+      true ->
+        validate_init_opts(rest, Map.put(seen, k, true))
+    end
   end
 
   @impl Zeroconf.Backend
@@ -73,8 +99,15 @@ defmodule Zeroconf.Contract.MockBackend do
     if daemon_state.auto_establish do
       do_register_service(opts, state)
     else
-      Process.sleep(daemon_state.register_timeout)
-      {:error, Error.new(:timeout, :register_service), state}
+      token = make_ref()
+
+      Process.send_after(
+        self(),
+        {:contract_mock_reg_timeout, token},
+        daemon_state.register_timeout
+      )
+
+      {:pending, token, %{state | pending: Map.put(state.pending, token, :register_service)}}
     end
   end
 
@@ -108,11 +141,26 @@ defmodule Zeroconf.Contract.MockBackend do
       interface_index: Keyword.get(opts, :interface_index, 0)
     }
 
-    {:ok, id, service, %{state | active: MapSet.put(state.active, id)}}
+    next_state = %{
+      state
+      | active: MapSet.put(state.active, id),
+        services: Map.put(state.services, id, %{service: service, rename_seq: 1})
+    }
+
+    {:ok, id, service, next_state}
   end
 
   @impl Zeroconf.Backend
-  def update_service_txt(_handle, _txt, state), do: {:ok, state}
+  def update_service_txt(handle, txt, state) do
+    case Map.fetch(state.services, handle) do
+      {:ok, entry} ->
+        updated = %{entry | service: %{entry.service | txt: txt}}
+        {:ok, %{state | services: Map.put(state.services, handle, updated)}}
+
+      :error ->
+        {:ok, state}
+    end
+  end
 
   @impl Zeroconf.Backend
   def register_alias(hostname, _ip, opts, state) do
@@ -143,7 +191,12 @@ defmodule Zeroconf.Contract.MockBackend do
   end
 
   @impl Zeroconf.Backend
-  def update_record(_handle, _rdata, _opts, state), do: {:ok, state}
+  def update_record(handle, _rdata, _opts, state) do
+    case MockDaemon.pop_script(state.daemon, {:update_record_error, handle}) do
+      {:ok, reason} -> {:error, Error.new(reason), state}
+      :default -> {:ok, state}
+    end
+  end
 
   @impl Zeroconf.Backend
   def browse_services(_type, _opts, state), do: alloc_handle(:browse_services, state)
@@ -185,29 +238,24 @@ defmodule Zeroconf.Contract.MockBackend do
   end
 
   @impl Zeroconf.Backend
-  def resolve_service_meta(%Instance{} = instance, opts, state) do
-    timeout = Keyword.get(opts, :timeout, 5_000)
-
+  def resolve_service_meta(%Instance{} = instance, _opts, state) do
     case MockDaemon.pop_script(state.daemon, {:resolve_service, instance.name, instance.type}) do
       {:ok, {:ok, spec}} ->
-        service = %Service{
-          name: instance.name,
-          type: instance.type,
-          domain: instance.domain,
-          host: spec.host,
-          port: spec.port,
-          txt: spec.txt,
-          interface_index: Map.get(spec, :interface_index, instance.interface_index)
-        }
-
-        {:ok, service, state}
+        {:ok, build_resolved_service(instance, spec), state}
 
       {:ok, {:error, reason}} ->
         {:error, Error.new(reason), state}
 
+      {:ok, {:stall, notify_pid}} ->
+        token = make_ref()
+        send(notify_pid, {:stalled_lookup, {:mock_stall, self(), token, instance}})
+
+        {:pending, token,
+         %{state | pending: Map.put(state.pending, token, {:resolve_service, instance})}}
+
       {:ok, :stall} ->
-        Process.sleep(timeout)
-        {:error, Error.new(:timeout, :resolve_service), state}
+        token = make_ref()
+        {:pending, token, %{state | pending: Map.put(state.pending, token, :stalled)}}
 
       :default ->
         {:error, Error.new(:timeout, :resolve_service), state}
@@ -215,9 +263,7 @@ defmodule Zeroconf.Contract.MockBackend do
   end
 
   @impl Zeroconf.Backend
-  def resolve_address(ip, opts, state) do
-    timeout = Keyword.get(opts, :timeout, 5_000)
-
+  def resolve_address(ip, _opts, state) do
     case MockDaemon.pop_script(state.daemon, {:resolve_address, ip}) do
       {:ok, {:ok, hostname}} ->
         {:ok, hostname, state}
@@ -226,8 +272,8 @@ defmodule Zeroconf.Contract.MockBackend do
         {:error, Error.new(reason), state}
 
       {:ok, :stall} ->
-        Process.sleep(timeout)
-        {:error, Error.new(:timeout, :resolve_address), state}
+        token = make_ref()
+        {:pending, token, %{state | pending: Map.put(state.pending, token, :resolve_address)}}
 
       :default ->
         {:ok, "mock.local", state}
@@ -237,7 +283,18 @@ defmodule Zeroconf.Contract.MockBackend do
   @impl Zeroconf.Backend
   def cancel(handle, state) do
     MockDaemon.free(state.daemon, handle)
-    {:ok, %{state | active: MapSet.delete(state.active, handle)}}
+
+    {:ok,
+     %{
+       state
+       | active: MapSet.delete(state.active, handle),
+         services: Map.delete(state.services, handle)
+     }}
+  end
+
+  @impl Zeroconf.Backend
+  def cancel_pending(token, state) do
+    {:retired, %{state | pending: Map.delete(state.pending, token)}}
   end
 
   @impl Zeroconf.Backend
@@ -248,8 +305,68 @@ defmodule Zeroconf.Contract.MockBackend do
   def handle_info({:contract_mock_error, handle, reason}, state) do
     MockDaemon.free(state.daemon, handle)
 
-    {:ok, [{:event, handle, {:error, Error.new(reason)}}],
-     %{state | active: MapSet.delete(state.active, handle)}}
+    next_state = %{
+      state
+      | active: MapSet.delete(state.active, handle),
+        services: Map.delete(state.services, handle)
+    }
+
+    {:ok, [{:terminal_event, handle, {:error, Error.new(reason)}}], next_state}
+  end
+
+  def handle_info({:contract_mock_late_collision, handle, true}, state) do
+    case Map.fetch(state.services, handle) do
+      {:ok, %{service: service, rename_seq: seq} = entry} ->
+        next_seq = seq + 1
+        base = Regex.replace(~r/ \(\d+\)$/, service.name, "")
+        renamed = %{service | name: "#{base} (#{next_seq})"}
+        updated = %{entry | service: renamed, rename_seq: next_seq}
+
+        {:ok, [{:event, handle, {:service_renamed, renamed}}],
+         %{state | services: Map.put(state.services, handle, updated)}}
+
+      :error ->
+        {:ok, [], state}
+    end
+  end
+
+  def handle_info({:contract_mock_late_collision, handle, false}, state) do
+    MockDaemon.free(state.daemon, handle)
+
+    next_state = %{
+      state
+      | active: MapSet.delete(state.active, handle),
+        services: Map.delete(state.services, handle)
+    }
+
+    {:ok, [{:terminal_event, handle, {:error, Error.new(:collision)}}], next_state}
+  end
+
+  def handle_info({:contract_mock_release_stall, token, instance, response}, state) do
+    case Map.pop(state.pending, token) do
+      {nil, _pending} ->
+        {:ok, [], state}
+
+      {_entry, next_pending} ->
+        reply =
+          case response do
+            {:ok, spec} -> {:value, build_resolved_service(instance, spec)}
+            {:error, reason} -> {:error, Error.new(reason)}
+          end
+
+        {:ok, [{:pending_reply, token, reply}], %{state | pending: next_pending}}
+    end
+  end
+
+  def handle_info({:contract_mock_reg_timeout, token}, state) do
+    case Map.pop(state.pending, token) do
+      {nil, _pending} ->
+        {:ok, [], state}
+
+      {_entry, next_pending} ->
+        {:ok, [{:pending_reply, token, {:error, Error.new(:timeout, :register_service)}}],
+         %{state | pending: next_pending}}
+    end
   end
 
   def handle_info({:contract_mock_disconnect, reason}, state) do
@@ -259,17 +376,26 @@ defmodule Zeroconf.Contract.MockBackend do
       state.active
       |> MapSet.to_list()
       |> Enum.sort()
-      |> Enum.map(&{:event, &1, {:error, err}})
+      |> Enum.map(&{:terminal_event, &1, {:error, err}})
 
     Enum.each(state.active, &MockDaemon.free(state.daemon, &1))
-    {:stop, {:disconnected, reason}, events, %{state | active: MapSet.new()}}
+
+    {:stop, {:disconnected, reason}, events,
+     %{state | active: MapSet.new(), services: %{}, pending: %{}}}
   end
 
   def handle_info(_msg, state), do: {:ok, [], state}
 
   @impl Zeroconf.Backend
   def terminate(_reason, state) do
-    Enum.each(state.active, &MockDaemon.free(state.daemon, &1))
+    Enum.each(state.active, fn handle ->
+      try do
+        MockDaemon.free(state.daemon, handle)
+      catch
+        :exit, _ -> :ok
+      end
+    end)
+
     :ok
   end
 
@@ -279,6 +405,18 @@ defmodule Zeroconf.Contract.MockBackend do
   defp alloc_handle(kind, state) do
     id = MockDaemon.allocate(state.daemon, kind)
     {:ok, id, %{state | active: MapSet.put(state.active, id)}}
+  end
+
+  defp build_resolved_service(instance, spec) do
+    %Service{
+      name: instance.name,
+      type: instance.type,
+      domain: instance.domain,
+      host: spec.host,
+      port: spec.port,
+      txt: spec.txt,
+      interface_index: Map.get(spec, :interface_index, instance.interface_index)
+    }
   end
 end
 
@@ -295,7 +433,13 @@ defmodule Zeroconf.Contract.MockFixture do
       reconfirm_record: true,
       supervision_restart: true,
       stall_registration: true,
-      stall_resolve_address: true
+      stall_resolve_address: true,
+      supports_stalled_lookup: true,
+      dual_stack_coalescing: false,
+      async_update_record_errors: false,
+      observed_record_ttl: :integer,
+      validate_backend_opts: true,
+      conflicting_reverse_ptr: false
     }
   end
 
@@ -307,14 +451,23 @@ defmodule Zeroconf.Contract.MockFixture do
         register_timeout: Keyword.get(opts, :register_timeout, 100)
       )
 
+    extra_backend_opts = Keyword.get(opts, :extra_backend_opts, [])
+    backend_opts = [daemon: daemon] ++ extra_backend_opts
+
     if Keyword.get(opts, :supervised, false) do
-      children = [{Zeroconf, backend: MockBackend, backend_opts: [daemon: daemon]}]
+      children = [{Zeroconf, backend: MockBackend, backend_opts: backend_opts}]
       {:ok, sup} = Supervisor.start_link(children, strategy: :one_for_one)
       [{_, zc, :worker, _}] = Supervisor.which_children(sup)
       {:ok, %{zc: zc, supervisor: sup, daemon: daemon}}
     else
-      {:ok, zc} = Zeroconf.start_link(backend: MockBackend, backend_opts: [daemon: daemon])
-      {:ok, %{zc: zc, supervisor: nil, daemon: daemon}}
+      case Zeroconf.start_link(backend: MockBackend, backend_opts: backend_opts) do
+        {:ok, zc} ->
+          {:ok, %{zc: zc, supervisor: nil, daemon: daemon}}
+
+        {:error, reason} ->
+          Helpers.stop_safely(daemon)
+          {:error, reason}
+      end
     end
   end
 
@@ -326,11 +479,12 @@ defmodule Zeroconf.Contract.MockFixture do
 
   @impl Zeroconf.Contract.Fixture
   def resource_counts(%{zc: zc, daemon: daemon}) do
-    %{backend_state: %{active: active}} = :sys.get_state(zc)
+    %{backend_state: %{active: active, pending: pending}} = :sys.get_state(zc)
 
     %{
       backend_handles: MapSet.size(active),
-      daemon_handles: MockDaemon.active_count(daemon)
+      daemon_handles: MockDaemon.active_count(daemon),
+      pending_ops: map_size(pending)
     }
   end
 
@@ -371,6 +525,32 @@ defmodule Zeroconf.Contract.MockFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
+  def script_conflicting_reverse_address(%{daemon: daemon}, ip, multicast_host, _unicast_host) do
+    MockDaemon.put_script(daemon, {:resolve_address, ip}, {:ok, multicast_host})
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def script_stalled_resolve_service(
+        %{daemon: daemon},
+        %Instance{name: name, type: type},
+        notify_pid
+      ) do
+    MockDaemon.put_script(daemon, {:resolve_service, name, type}, {:stall, notify_pid})
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def release_stalled_lookup(_ctx, {:mock_stall, zc, token, instance}, response) do
+    send(zc, {:contract_mock_release_stall, token, instance, response})
+    :ok
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def script_update_record_error(%{zc: zc, daemon: daemon}, ref, reason) do
+    {:ok, handle} = Helpers.backend_ref_for(zc, ref)
+    MockDaemon.put_script(daemon, {:update_record_error, handle}, reason)
+  end
+
+  @impl Zeroconf.Contract.Fixture
   def emit_event(%{zc: zc}, {:captured, handle}, event) do
     send(zc, {:contract_mock_event, handle, event})
     :ok
@@ -383,9 +563,35 @@ defmodule Zeroconf.Contract.MockFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
+  def emit_subtype_service_event(ctx, ref, direction, _subtype, %Instance{} = inst) do
+    event = if direction == :added, do: {:service_added, inst}, else: {:service_removed, inst}
+    emit_event(ctx, ref, event)
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def emit_dual_stack_service_event(ctx, ref, _protocol, direction, %Instance{} = inst) do
+    event = if direction == :added, do: {:service_added, inst}, else: {:service_removed, inst}
+    emit_event(ctx, ref, event)
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def emit_batch_marker(%{zc: zc}, ref, marker) do
+    {:ok, handle} = Helpers.backend_ref_for(zc, ref)
+    send(zc, {:contract_mock_event, handle, marker})
+    :ok
+  end
+
+  @impl Zeroconf.Contract.Fixture
   def inject_handle_error(%{zc: zc}, ref, reason) do
     {:ok, handle} = Helpers.backend_ref_for(zc, ref)
     send(zc, {:contract_mock_error, handle, reason})
+    :ok
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def inject_service_late_collision(%{zc: zc}, ref, auto_rename) do
+    {:ok, handle} = Helpers.backend_ref_for(zc, ref)
+    send(zc, {:contract_mock_late_collision, handle, auto_rename})
     :ok
   end
 

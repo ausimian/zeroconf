@@ -1,13 +1,9 @@
 defmodule Zeroconf.Contract.Scenarios.Lifecycle do
   @moduledoc """
   Shared deterministic contract scenarios for resource ownership, concurrent
-  owner cleanup, cancellation, late reply suppression, deadlines, terminal
-  errors, and fatal disconnect recovery.
-
-  Phase 2 extension points:
-    * C8  — concurrent stalled lookup + owner cleanup + infinite lookup caller death.
-    * C9/A8 — setup deadlines, abandoned watches, and stalled default registration.
-    * C11 — terminal error handle retirement and monitor cleanup vs recoverable update error.
+  stalled lookups (C8/C9/A8), abandoned setup & late reply cleanup, cancellation,
+  terminal error handle retirement (C11), deadlines, and fatal disconnect
+  supervision recovery.
   """
 
   import ExUnit.Assertions
@@ -28,8 +24,15 @@ defmodule Zeroconf.Contract.Scenarios.Lifecycle do
           unquote(__MODULE__).run_owner_crash_cleanup(unquote(fixture), &on_exit/1)
         end
 
-        test "post-establishment terminal handle errors deliver {:error, %Zeroconf.Error{}} to owner" do
-          unquote(__MODULE__).run_terminal_handle_error(unquote(fixture), &on_exit/1)
+        test "terminal handle errors automatically retire ref, clean handle_meta/monitors, and preserve sibling handles" do
+          unquote(__MODULE__).run_terminal_handle_retirement(unquote(fixture), &on_exit/1)
+        end
+
+        test "server remains responsive during a stalled pending lookup and cleans up abandoned lookups and late replies" do
+          unquote(__MODULE__).run_concurrent_stalled_lookup_and_abandonment(
+            unquote(fixture),
+            &on_exit/1
+          )
         end
 
         test "stalled registration times out without leaking registry or backend handles" do
@@ -37,7 +40,7 @@ defmodule Zeroconf.Contract.Scenarios.Lifecycle do
         end
 
         @tag :capture_log
-        test "fatal disconnect flushes {:error, %Zeroconf.Error{reason: :disconnected}} and recovers under supervision" do
+        test "fatal disconnect flushes {ref, {:error, %Zeroconf.Error{reason: :disconnected}}} and recovers under supervision" do
           unquote(__MODULE__).run_disconnect_recovery(unquote(fixture), &on_exit/1)
         end
       end
@@ -48,22 +51,16 @@ defmodule Zeroconf.Contract.Scenarios.Lifecycle do
     {:ok, ctx} = fixture.start_server([])
     on_exit_fun.(fn -> fixture.stop_server(ctx) end)
 
-    assert {:ok, ref} = Zeroconf.browse_services(ctx.zc, "_http._tcp")
+    assert {:ok, ref} = Zeroconf.browse_services(ctx.zc, "_http._tcp", into: self())
     token = fixture.capture_handle(ctx, ref)
 
     assert :ok = Zeroconf.cancel(ctx.zc, ref)
     assert {:error, :not_found} = Zeroconf.cancel(ctx.zc, ref)
     Helpers.assert_clean_state(fixture, ctx)
 
-    late_inst = %Instance{
-      name: "Late",
-      type: "_http._tcp",
-      domain: "local",
-      interface_index: 2
-    }
-
+    late_inst = %Instance{name: "Late", type: "_http._tcp", domain: "local", interface_index: 2}
     :ok = fixture.emit_event(ctx, token, {:service_added, late_inst})
-    refute_receive {:zeroconf, ^ref, _}, 50
+    refute_receive {^ref, _}, 50
     Helpers.assert_clean_state(fixture, ctx)
   end
 
@@ -71,13 +68,13 @@ defmodule Zeroconf.Contract.Scenarios.Lifecycle do
     {:ok, ctx} = fixture.start_server([])
     on_exit_fun.(fn -> fixture.stop_server(ctx) end)
 
-    assert {:ok, keep_ref} = Zeroconf.browse_services(ctx.zc, "_keep._tcp")
+    assert {:ok, keep_ref} = Zeroconf.browse_services(ctx.zc, "_keep._tcp", into: self())
 
     parent = self()
 
     owner =
       spawn(fn ->
-        {:ok, b_ref} = Zeroconf.browse_services(ctx.zc, "_http._tcp")
+        {:ok, b_ref} = Zeroconf.browse_services(ctx.zc, "_http._tcp", into: self())
 
         {:ok, s_ref, %Service{}} =
           Zeroconf.register_service(ctx.zc, name: "OwnerSvc", type: "_http._tcp", port: 4100)
@@ -91,6 +88,7 @@ defmodule Zeroconf.Contract.Scenarios.Lifecycle do
 
     stats = Helpers.registry_stats(ctx.zc)
     assert stats.handles == 3
+    assert stats.handle_meta == 2
     assert stats.owners == 2
     assert stats.monitors == 2
 
@@ -101,7 +99,7 @@ defmodule Zeroconf.Contract.Scenarios.Lifecycle do
       reg = Helpers.registry_stats(ctx.zc)
       res = fixture.resource_counts(ctx)
 
-      reg.handles == 1 and reg.owners == 1 and reg.monitors == 1 and
+      reg.handles == 1 and reg.handle_meta == 1 and reg.owners == 1 and reg.monitors == 1 and
         res.backend_handles == 1 and res.daemon_handles == 1
     end)
 
@@ -113,25 +111,118 @@ defmodule Zeroconf.Contract.Scenarios.Lifecycle do
     }
 
     :ok = fixture.emit_event(ctx, keep_ref, {:service_added, keep_inst})
-    assert_receive {:zeroconf, ^keep_ref, {:service_added, ^keep_inst}}, 1_000
+    assert_receive {^keep_ref, {:service_added, ^keep_inst}}, 1_000
 
     assert :ok = Zeroconf.cancel(ctx.zc, keep_ref)
     Helpers.assert_clean_state(fixture, ctx)
   end
 
-  def run_terminal_handle_error(fixture, on_exit_fun) do
+  def run_terminal_handle_retirement(fixture, on_exit_fun) do
     {:ok, ctx} = fixture.start_server([])
     on_exit_fun.(fn -> fixture.stop_server(ctx) end)
+
+    # Hold sibling handles under the same owner to verify monitor stays alive while sibling survives.
+    assert {:ok, keep_ref} = Zeroconf.browse_services(ctx.zc, "_keep._tcp", into: self())
 
     assert {:ok, s_ref, %Service{}} =
              Zeroconf.register_service(ctx.zc, name: "ErrSvc", type: "_http._tcp", port: 4101)
 
-    :ok = fixture.inject_handle_error(ctx, s_ref, :daemon_error)
-    assert_receive {:zeroconf, ^s_ref, {:error, %Error{reason: :daemon_error}}}, 1_000
+    assert {:ok, b_ref} = Zeroconf.browse_services(ctx.zc, "_fail._tcp", into: self())
+    b_token = fixture.capture_handle(ctx, b_ref)
 
-    # Phase 2 / C11 will automatically retire terminal handles from the registry.
-    _ = Zeroconf.cancel(ctx.zc, s_ref)
+    # C11: terminal error on service retires s_ref automatically (no manual cancel needed).
+    :ok = fixture.inject_handle_error(ctx, s_ref, :daemon_error)
+    assert_receive {^s_ref, {:error, %Error{reason: :daemon_error}}}, 1_000
+    assert {:error, :not_found} = Zeroconf.cancel(ctx.zc, s_ref)
+    assert {:error, :not_found} = Zeroconf.update_service_txt(ctx.zc, s_ref, [{"v", "2"}])
+
+    # C11: terminal error on browser retires b_ref, cleans handle_meta, and drops subsequent events.
+    :ok = fixture.inject_handle_error(ctx, b_ref, :daemon_error)
+    assert_receive {^b_ref, {:error, %Error{reason: :daemon_error}}}, 1_000
+    assert {:error, :not_found} = Zeroconf.cancel(ctx.zc, b_ref)
+
+    Helpers.wait_until(fn ->
+      reg = Helpers.registry_stats(ctx.zc)
+      res = fixture.resource_counts(ctx)
+
+      reg.handles == 1 and reg.handle_meta == 1 and reg.owners == 1 and reg.monitors == 1 and
+        res.backend_handles == 1 and res.daemon_handles == 1
+    end)
+
+    :ok =
+      fixture.emit_event(
+        ctx,
+        b_token,
+        {:service_added, %Instance{name: "Ghost", type: "_fail._tcp"}}
+      )
+
+    refute_receive {^b_ref, _}, 40
+
+    # Cancelling the last remaining handle demonitors the owner completely.
+    assert :ok = Zeroconf.cancel(ctx.zc, keep_ref)
     Helpers.assert_clean_state(fixture, ctx)
+  end
+
+  def run_concurrent_stalled_lookup_and_abandonment(fixture, on_exit_fun) do
+    if Map.get(fixture.capabilities(), :supports_stalled_lookup, false) do
+      {:ok, ctx} = fixture.start_server([])
+      on_exit_fun.(fn -> fixture.stop_server(ctx) end)
+
+      stalled_inst = %Instance{
+        name: "SlowSvc",
+        type: "_http._tcp",
+        domain: "local",
+        interface_index: 2
+      }
+
+      # 1. Start a stalled resolve_service with timeout: :infinity in a separate caller process.
+      :ok = fixture.script_stalled_resolve_service(ctx, stalled_inst, self())
+
+      caller =
+        spawn(fn ->
+          Zeroconf.resolve_service(ctx.zc, stalled_inst, timeout: :infinity)
+        end)
+
+      caller_mon = Process.monitor(caller)
+      assert_receive {:stalled_lookup, stall_token}, 2_000
+
+      # 2. Server stays non-blocking and responsive for concurrent operations while stalled_inst is pending.
+      assert {:ok, fast_ref} = Zeroconf.browse_services(ctx.zc, "_fast._tcp", into: self())
+      assert :ok = Zeroconf.cancel(ctx.zc, fast_ref)
+
+      # 3. Killing the waiting caller abandons the pending lookup and cleans up registry/backend/daemon.
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^caller_mon, :process, ^caller, :killed}, 1_000
+      Helpers.assert_clean_state(fixture, ctx)
+
+      # 4. A late reply arriving after caller abandonment is safely ignored without leaking state.
+      :ok =
+        fixture.release_stalled_lookup(
+          ctx,
+          stall_token,
+          {:ok, %{host: "slow.local", port: 8080, txt: [], interface_index: 2}}
+        )
+
+      Helpers.assert_clean_state(fixture, ctx)
+
+      # 5. Stalled lookup expiring via finite timeout returns {:error, %Error{reason: :timeout}} and cleans up.
+      :ok = fixture.script_stalled_resolve_service(ctx, stalled_inst, self())
+
+      assert {:error, %Error{reason: :timeout}} =
+               Zeroconf.resolve_service(ctx.zc, stalled_inst, timeout: 40)
+
+      assert_receive {:stalled_lookup, timed_out_token}, 1_000
+      Helpers.assert_clean_state(fixture, ctx)
+
+      :ok =
+        fixture.release_stalled_lookup(
+          ctx,
+          timed_out_token,
+          {:ok, %{host: "late.local", port: 8080, txt: [], interface_index: 2}}
+        )
+
+      Helpers.assert_clean_state(fixture, ctx)
+    end
   end
 
   def run_stalled_registration(fixture, on_exit_fun) do
@@ -161,15 +252,15 @@ defmodule Zeroconf.Contract.Scenarios.Lifecycle do
       sup = ctx.supervisor
       mon = Process.monitor(zc1)
 
-      assert {:ok, ref} = Zeroconf.browse_services(zc1, "_http._tcp")
+      assert {:ok, ref} = Zeroconf.browse_services(zc1, "_http._tcp", into: self())
 
       :ok = fixture.disconnect(ctx, :connection_lost)
 
-      assert_receive {:zeroconf, ^ref, {:error, %Error{reason: :disconnected}}}, 1_000
+      assert_receive {^ref, {:error, %Error{reason: :disconnected}}}, 1_000
       assert_receive {:DOWN, ^mon, :process, ^zc1, _reason}, 1_000
 
       zc2 = await_restarted_child(sup, zc1)
-      assert {:ok, ref2} = Zeroconf.browse_services(zc2, "_http._tcp")
+      assert {:ok, ref2} = Zeroconf.browse_services(zc2, "_http._tcp", into: self())
       assert :ok = Zeroconf.cancel(zc2, ref2)
     end
   end
