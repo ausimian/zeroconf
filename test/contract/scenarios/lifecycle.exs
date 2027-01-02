@@ -35,6 +35,13 @@ defmodule Zeroconf.Contract.Scenarios.Lifecycle do
           )
         end
 
+        test "abandoned handle-creating setup tracks abandonment and cancels late handle-bearing reply cleanly" do
+          unquote(__MODULE__).run_abandoned_handle_bearing_late_reply(
+            unquote(fixture),
+            &on_exit/1
+          )
+        end
+
         test "stalled registration times out without leaking registry or backend handles" do
           unquote(__MODULE__).run_stalled_registration(unquote(fixture), &on_exit/1)
         end
@@ -223,6 +230,61 @@ defmodule Zeroconf.Contract.Scenarios.Lifecycle do
 
       Helpers.assert_clean_state(fixture, ctx)
     end
+  end
+
+  def run_abandoned_handle_bearing_late_reply(fixture, on_exit_fun) do
+    caps = fixture.capabilities()
+
+    if Map.get(caps, :supports_stalled_registration_late_reply, false) do
+      do_run_abandoned_handle_bearing_late_reply(fixture, caps, on_exit_fun)
+    end
+  end
+
+  defp do_run_abandoned_handle_bearing_late_reply(fixture, caps, on_exit_fun) do
+    {:ok, ctx} = fixture.start_server([])
+    on_exit_fun.(fn -> fixture.stop_server(ctx) end)
+
+    :ok = fixture.script_stalled_register_service(ctx, "AbandonedSvc", self())
+
+    caller =
+      spawn(fn ->
+        Zeroconf.register_service(ctx.zc,
+          name: "AbandonedSvc",
+          type: "_http._tcp",
+          port: 4120
+        )
+      end)
+
+    caller_mon = Process.monitor(caller)
+    assert_receive {:stalled_registration, stall_token}, 2_000
+
+    # Server remains responsive to concurrent calls while registration is stalled.
+    assert {:ok, fast_ref} = Zeroconf.browse_services(ctx.zc, "_fast._tcp", into: self())
+    assert :ok = Zeroconf.cancel(ctx.zc, fast_ref)
+
+    # Abandon the pending handle-creating setup by killing its caller.
+    Process.exit(caller, :kill)
+    assert_receive {:DOWN, ^caller_mon, :process, ^caller, :killed}, 1_000
+
+    await_abandoned_pending(ctx.zc, Map.get(caps, :tracks_server_abandoned_pending, false))
+
+    # Release a late successful handle-bearing reply after abandonment.
+    :ok = fixture.release_stalled_registration(ctx, stall_token)
+
+    # Synchronize on Zeroconf.Server processing the late reply and verify full cleanup.
+    _ = :sys.get_state(ctx.zc)
+    Helpers.assert_clean_state(fixture, ctx)
+  end
+
+  defp await_abandoned_pending(zc, true) do
+    Helpers.wait_until(fn ->
+      stats = Helpers.registry_stats(zc)
+      stats.pending == 0 and stats.abandoned_pending == 1
+    end)
+  end
+
+  defp await_abandoned_pending(zc, false) do
+    Helpers.wait_until(fn -> Helpers.registry_stats(zc).pending == 0 end)
   end
 
   def run_stalled_registration(fixture, on_exit_fun) do

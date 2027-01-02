@@ -20,6 +20,8 @@ defmodule Zeroconf.Contract.Fixture do
           optional(:stall_registration) => boolean(),
           optional(:stall_resolve_address) => boolean(),
           optional(:supports_stalled_lookup) => boolean(),
+          optional(:supports_stalled_registration_late_reply) => boolean(),
+          optional(:tracks_server_abandoned_pending) => boolean(),
           optional(:dual_stack_coalescing) => boolean(),
           optional(:async_update_record_errors) => boolean(),
           optional(:observed_record_ttl) => :integer | nil,
@@ -93,6 +95,14 @@ defmodule Zeroconf.Contract.Fixture do
   @callback resource_counts(ctx()) :: resource_counts()
 
   @doc """
+  Returns the PIDs monitored internally by the backend itself when idle (for
+  example Bonjour's internal `Zeroconf.Bonjour.Server` monitor), so
+  `Zeroconf.Contract.Helpers.assert_clean_state/3` can verify real BEAM process
+  monitors via `Process.info(zc, :monitors)`.
+  """
+  @callback baseline_monitor_pids(zc :: pid()) :: [pid()]
+
+  @doc """
   Captures an opaque handle token for an active public `ref` so late replies
   can be injected after `Zeroconf.cancel/2`.
   """
@@ -150,6 +160,20 @@ defmodule Zeroconf.Contract.Fixture do
   """
   @callback release_stalled_lookup(ctx(), stall_token :: term(), resolve_service_response()) ::
               :ok
+
+  @doc """
+  Scripts the next `register_service/2` for `name` to stall before establishment
+  and notify `notify_pid` with `{:stalled_registration, stall_token}` so the
+  test can abandon the caller and release a late handle-bearing reply.
+  """
+  @callback script_stalled_register_service(ctx(), name :: String.t(), notify_pid :: pid()) :: :ok
+
+  @doc """
+  Releases a previously stalled `register_service/2` with a late successful
+  handle-bearing completion after caller abandonment to verify late-handle
+  cancellation and `abandoned_pending` cleanup.
+  """
+  @callback release_stalled_registration(ctx(), stall_token :: term()) :: :ok
 
   @doc """
   Scripts the next `update_record/4` on active `ref` to fail with a recoverable
@@ -227,6 +251,7 @@ defmodule Zeroconf.Contract.LiveFixture do
           optional(:observed_record_ttl) => :integer | nil,
           optional(:strip_avahi_cookie_txt) => boolean(),
           optional(:check_avahi_dual_stack_env) => boolean(),
+          optional(:strict_local_host_reverse_match) => boolean(),
           optional(:supports_multicast_ptr_registration) => boolean(),
           optional(:alias_update_goodbye_wait) => boolean()
         }
@@ -254,4 +279,10 @@ defmodule Zeroconf.Contract.LiveFixture do
 
   @doc "Returns live backend handle count for leak verification."
   @callback live_handle_count(pid()) :: non_neg_integer()
+
+  @doc """
+  Returns the PIDs monitored internally by the backend itself when idle so live
+  cleanup assertions can verify real BEAM monitors via `Process.info(zc, :monitors)`.
+  """
+  @callback baseline_monitor_pids(pid()) :: [pid()]
 end

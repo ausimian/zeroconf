@@ -58,9 +58,31 @@ defmodule Zeroconf.Contract.Helpers do
   end
 
   @doc """
-  Asserts that `Zeroconf.Server`'s registry, monitors, `handle_meta`, pending
-  tables, backend adapter handles, and fake daemon handles have all returned to
-  zero within `timeout_ms`.
+  Returns real BEAM process monitors held by `zc` via `Process.info(zc, :monitors)`.
+  """
+  @spec beam_monitors(pid()) :: [{:process, pid() | {atom(), node()}}]
+  def beam_monitors(zc) when is_pid(zc) do
+    case Process.info(zc, :monitors) do
+      {:monitors, mons} -> Enum.sort(mons)
+      nil -> []
+    end
+  end
+
+  @doc """
+  Returns the expected baseline BEAM monitor list for `zc` when idle.
+  """
+  @spec baseline_beam_monitors(module(), pid()) :: [{:process, pid()}]
+  def baseline_beam_monitors(fixture, zc) when is_pid(zc) do
+    zc
+    |> fixture.baseline_monitor_pids()
+    |> Enum.map(&{:process, &1})
+    |> Enum.sort()
+  end
+
+  @doc """
+  Asserts that `Zeroconf.Server`'s registry, real BEAM process monitors,
+  `handle_meta`, pending tables, backend adapter handles, and fake daemon
+  handles have all returned to zero/baseline within `timeout_ms`.
   """
   @spec assert_clean_state(module(), map(), pos_integer()) :: :ok
   def assert_clean_state(fixture, %{zc: zc} = ctx, timeout_ms \\ 1_000) do
@@ -68,44 +90,89 @@ defmodule Zeroconf.Contract.Helpers do
       fn ->
         reg = registry_stats(zc)
         res = fixture.resource_counts(ctx)
+        actual_mons = beam_monitors(zc)
+        expected_mons = baseline_beam_monitors(fixture, zc)
 
         registry_empty?(reg) and
+          actual_mons == expected_mons and
           res.backend_handles == 0 and
           res.daemon_handles == 0 and
           Map.get(res, :pending_ops, 0) == 0
       end,
       timeout_ms,
       fn ->
-        "expected clean registry, handle_meta, pending, and backend/daemon resources, got " <>
-          "registry=#{inspect(registry_stats(zc))} resources=#{inspect(fixture.resource_counts(ctx))}"
+        "expected clean registry, BEAM monitors, handle_meta, pending, and backend/daemon resources, got " <>
+          "registry=#{inspect(registry_stats(zc))} " <>
+          "beam_monitors=#{inspect(beam_monitors(zc))} " <>
+          "expected_monitors=#{inspect(baseline_beam_monitors(fixture, zc))} " <>
+          "resources=#{inspect(fixture.resource_counts(ctx))}"
       end
     )
   end
 
   @doc """
-  Asserts that `Zeroconf.Server`'s live registry and backend handles match
-  `expected` (with zero pending operations).
+  Asserts that `Zeroconf.Server`'s live registry, real BEAM monitors, and
+  backend handles match `expected` (with zero pending/abandoned/provisional
+  entries; when `expected == 0`, asserts every tracking field is empty and
+  real BEAM monitors match the backend baseline).
   """
   @spec assert_live_handle_count(module(), pid(), non_neg_integer(), pos_integer()) :: :ok
-  def assert_live_handle_count(fixture, zc, expected, timeout_ms \\ 2_000) do
+  def assert_live_handle_count(fixture, zc, expected, timeout_ms \\ 2_000)
+
+  def assert_live_handle_count(fixture, zc, 0, timeout_ms) do
     wait_until(
       fn ->
         reg = registry_stats(zc)
         backend_count = fixture.live_handle_count(zc)
+        actual_mons = beam_monitors(zc)
+        expected_mons = baseline_beam_monitors(fixture, zc)
 
-        reg.handles == expected and
-          reg.backend_refs == expected and
-          reg.handle_meta <= expected and
-          reg.pending == 0 and
-          reg.pending_monitors == 0 and
-          reg.provisional_handoffs == 0 and
-          backend_count == expected
+        registry_empty?(reg) and actual_mons == expected_mons and backend_count == 0
+      end,
+      timeout_ms,
+      fn ->
+        "expected 0 live handles and clean registry/monitors, got " <>
+          "registry=#{inspect(registry_stats(zc))} " <>
+          "beam_monitors=#{inspect(beam_monitors(zc))} " <>
+          "expected_monitors=#{inspect(baseline_beam_monitors(fixture, zc))} " <>
+          "backend_handles=#{fixture.live_handle_count(zc)}"
+      end
+    )
+  end
+
+  def assert_live_handle_count(fixture, zc, expected, timeout_ms) do
+    wait_until(
+      fn ->
+        reg = registry_stats(zc)
+        live_counts_match?(reg, expected, fixture.live_handle_count(zc))
       end,
       timeout_ms,
       fn ->
         "expected #{expected} live handle(s), got registry=#{inspect(registry_stats(zc))} " <>
           "backend_handles=#{fixture.live_handle_count(zc)}"
       end
+    )
+  end
+
+  defp live_counts_match?(reg, expected, backend_count) do
+    reg.handles == expected and
+      reg.backend_refs == expected and
+      reg.handle_meta <= expected and
+      backend_count == expected and
+      no_transient_entries?(reg)
+  end
+
+  defp no_transient_entries?(reg) do
+    Enum.all?(
+      [
+        reg.pending,
+        reg.pending_monitors,
+        reg.pending_order,
+        reg.abandoned_pending,
+        reg.provisional_handoffs,
+        reg.provisional_monitors
+      ],
+      &(&1 == 0)
     )
   end
 

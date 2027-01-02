@@ -236,6 +236,7 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
     token = Helpers.unique_token()
     svc_name = "zc-dual-#{token}"
     svc_type = Helpers.unique_service_type(token)
+    caps = fixture.capabilities()
 
     assert {:ok, reg_ref, %Service{}} =
              Zeroconf.register_service(zc, name: svc_name, type: svc_type, port: 42_105)
@@ -244,7 +245,35 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
              Zeroconf.browse_services(zc, svc_type, domain: "local", into: self())
 
     first = await_service_added!(browse_ref, svc_name, svc_type)
-    extra_adds = collect_matching_events(browse_ref, :service_added, svc_name, svc_type, 350)
+
+    # Establish active interfaces and verify dual-stack precondition when requested.
+    assert {:ok, %Service{host: host}} = Zeroconf.resolve_service(zc, first, timeout: 5_000)
+
+    scoped_addrs =
+      zc
+      |> Zeroconf.resolve_host(host, family: :any, scoped: true, timeout: 1_500)
+      |> Enum.to_list()
+
+    if Map.get(caps, :check_avahi_dual_stack_env, false) and
+         System.get_env("ZEROCONF_AVAHI_EXPECT_DUAL_STACK") in ["1", "true", "yes"] do
+      has_v4? = Enum.any?(scoped_addrs, fn {ip, _ifi} -> tuple_size(ip) == 4 end)
+      has_v6? = Enum.any?(scoped_addrs, fn {ip, _ifi} -> tuple_size(ip) == 8 end)
+
+      assert has_v4? and has_v6?,
+             "expected dual-stack host #{host} to resolve both IPv4 and IPv6 addresses, " <>
+               "got #{inspect(scoped_addrs)}"
+
+      Helpers.wait_until(
+        fn -> avahi_dual_stack_tracked?(zc, svc_name, svc_type) end,
+        3_000,
+        fn ->
+          "expected avahi-daemon to report both IPv4 and IPv6 protocols for #{svc_name} (#{svc_type})"
+        end
+      )
+    end
+
+    # Drain any additional per-interface additions already queued during resolution.
+    extra_adds = collect_matching_events(browse_ref, :service_added, svc_name, svc_type, 100)
     added = [first | extra_adds]
 
     added_by_if = Enum.frequencies_by(added, & &1.interface_index)
@@ -462,29 +491,27 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
   end
 
   defp verify_live_reverse_lookup(fixture, zc, token) do
-    # 1. Portable live host reverse lookup: publish a temporary service, resolve its
-    #    host & IPv4, and verify resolve_address/3 returns a matching .local hostname
-    #    (on dual-stack Docker Avahi with enable-wide-area=yes, this also verifies
-    #    mDNS PTR wins over Docker's conflicting unicast reverse DNS).
-    {host_name, host_ip} = discover_local_host_ip(zc, token)
+    caps = fixture.capabilities()
 
-    case host_ip do
-      nil ->
-        :ok
+    # 1. Local host reverse lookup: when strict_local_host_reverse_match is true (Avahi),
+    #    require a non-empty IPv4 resolution and unconditionally assert the resolved
+    #    hostname matches host_name (catching any conflicting unicast PTR shadow).
+    if Map.get(caps, :strict_local_host_reverse_match, false) do
+      {host_name, host_ip} = discover_local_host_ip(zc, token)
+      assert Helpers.valid_ip?(host_ip), "expected live IPv4 address for #{host_name}"
+      assert {:ok, reversed} = Zeroconf.resolve_address(zc, host_ip, timeout: 5_000)
 
-      ip ->
-        assert {:ok, reversed} = Zeroconf.resolve_address(zc, ip, timeout: 5_000)
-        assert is_binary(reversed) and byte_size(reversed) > 0
-
-        if String.ends_with?(String.downcase(reversed), ".local") do
-          assert Helpers.matches_host?(reversed, host_name)
-        end
+      assert Helpers.matches_host?(reversed, host_name),
+             "expected reverse lookup of #{inspect(host_ip)} to match #{host_name}, got #{inspect(reversed)}"
+    else
+      assert Map.has_key?(fixture.platform_exceptions(), :local_host_reverse_match)
+      assert {:ok, loopback} = Zeroconf.resolve_address(zc, {127, 0, 0, 1}, timeout: 5_000)
+      assert is_binary(loopback) and byte_size(loopback) > 0
     end
 
     # 2. When supported by the daemon (Bonjour), also verify synthetic RFC 5737
-    #    ForceMulticast PTR registration & lookup. Avahi rejects raw *.in-addr.arpa
-    #    record publication via EntryGroup.AddRecord with NotSupportedError.
-    if Map.get(fixture.capabilities(), :supports_multicast_ptr_registration, false) do
+    #    ForceMulticast PTR registration & unconditional reverse hostname match.
+    if Map.get(caps, :supports_multicast_ptr_registration, false) do
       octet = :rand.uniform(240) + 10
       test_ip = {192, 0, 2, octet}
       arpa_name = "#{octet}.2.0.192.in-addr.arpa"
@@ -496,11 +523,34 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
       assert {:ok, ptr_ref} = Zeroconf.register_record(zc, rec, shared: true)
 
       assert {:ok, reversed} = Zeroconf.resolve_address(zc, test_ip, timeout: 5_000)
-      assert Helpers.matches_host?(reversed, target)
+
+      assert Helpers.matches_host?(reversed, target),
+             "expected reverse lookup of #{inspect(test_ip)} to match #{target}, got #{inspect(reversed)}"
+
       assert :ok = Zeroconf.cancel(zc, ptr_ref)
     else
       assert Map.has_key?(fixture.platform_exceptions(), :multicast_ptr_registration)
     end
+  end
+
+  defp avahi_dual_stack_tracked?(zc, svc_name, svc_type) do
+    case :sys.get_state(zc).backend_state do
+      %{tracked_items: tracked} ->
+        Enum.any?(Map.values(tracked), &items_have_dual_stack?(&1, svc_name, svc_type))
+
+      _other ->
+        false
+    end
+  end
+
+  defp items_have_dual_stack?(items, svc_name, svc_type) do
+    Enum.any?(items, fn
+      {%Instance{name: ^svc_name, type: ^svc_type}, protocols} ->
+        MapSet.member?(protocols, 0) and MapSet.member?(protocols, 1)
+
+      _other ->
+        false
+    end)
   end
 
   defp discover_local_host_ip(zc, token) do

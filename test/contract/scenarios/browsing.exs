@@ -234,32 +234,89 @@ defmodule Zeroconf.Contract.Scenarios.Browsing do
     refute_receive {_, :timeout}, 30
     Helpers.assert_clean_state(fixture, ctx)
 
-    # 3. Finite stream timeout ends normally without yielding :timeout sentinel.
-    inst = %Instance{name: "Bounded", type: "_http._tcp", domain: "local", interface_index: 2}
-
-    emitter =
-      Task.async(fn ->
+    # 3. Finite stream timeout is an absolute deadline (not reset by sustained traffic),
+    #    ends normally without yielding :timeout sentinel, and retires resources cleanly.
+    stream_feeder =
+      spawn_link(fn ->
         ref = await_single_active_ref(ctx.zc)
-        :ok = fixture.emit_event(ctx, ref, {:service_added, inst})
+        token = fixture.capture_handle(ctx, ref)
         :ok = fixture.emit_batch_marker(ctx, ref, :all_for_now)
+        feed_periodic_services(fixture, ctx, token, "StreamTick", 20, 20)
       end)
 
-    events = Zeroconf.browse_services(ctx.zc, "_http._tcp", timeout: 80) |> Enum.to_list()
-    :ok = Task.await(emitter, 2_000)
-    assert events == [{:service_added, inst}]
+    t0 = System.monotonic_time(:millisecond)
+    events = Zeroconf.browse_services(ctx.zc, "_http._tcp", timeout: 100) |> Enum.to_list()
+    stream_elapsed = System.monotonic_time(:millisecond) - t0
+    Process.unlink(stream_feeder)
+    Process.exit(stream_feeder, :kill)
+
+    assert events != []
+    assert stream_elapsed < 350
+    refute :timeout in events
+    refute :all_for_now in events
+    refute :done in events
     Helpers.assert_clean_state(fixture, ctx)
 
-    # 4. Finite into: pid timeout delivers {ref, :timeout} once and retires handle.
-    assert {:ok, ref} =
-             Zeroconf.browse_services(ctx.zc, "_http._tcp", into: self(), timeout: 60)
+    # 3b. Paused lazy stream consumer: backend watch retires on expiry even while consumer sleeps.
+    inst1 = %Instance{name: "Paused-1", type: "_http._tcp", domain: "local", interface_index: 2}
+    inst2 = %Instance{name: "Paused-2", type: "_http._tcp", domain: "local", interface_index: 2}
 
-    :ok = fixture.emit_event(ctx, ref, {:service_added, inst})
+    paused_emitter =
+      Task.async(fn ->
+        ref = await_single_active_ref(ctx.zc)
+        :ok = fixture.emit_event(ctx, ref, {:service_added, inst1})
+        :ok = fixture.emit_event(ctx, ref, {:service_added, inst2})
+      end)
+
+    paused_events =
+      ctx.zc
+      |> Zeroconf.browse_services("_http._tcp", timeout: 80)
+      |> Stream.each(fn _ev ->
+        Process.sleep(110)
+        Helpers.assert_clean_state(fixture, ctx, 500)
+      end)
+      |> Enum.to_list()
+
+    :ok = Task.await(paused_emitter, 2_000)
+    assert paused_events == [{:service_added, inst1}]
+    Helpers.assert_clean_state(fixture, ctx)
+
+    # 4. Finite into: pid timeout is an absolute deadline (not reset by sustained traffic),
+    #    delivers {ref, :timeout} once, ignores post-expiry events, and retires handle.
+    assert {:ok, ref} =
+             Zeroconf.browse_services(ctx.zc, "_http._tcp", into: self(), timeout: 100)
+
+    token = fixture.capture_handle(ctx, ref)
     :ok = fixture.emit_batch_marker(ctx, ref, :all_for_now)
 
-    received = Helpers.collect_until_timeout!(ref, 1_000)
-    assert received == [{:service_added, inst}]
+    into_feeder =
+      spawn_link(fn ->
+        feed_periodic_services(fixture, ctx, token, "IntoTick", 20, 20)
+      end)
+
+    t1 = System.monotonic_time(:millisecond)
+    received = Helpers.collect_until_timeout!(ref, 600)
+    into_elapsed = System.monotonic_time(:millisecond) - t1
+
+    assert received != []
+    assert into_elapsed < 350
+    refute :all_for_now in received
+    refute :done in received
     assert {:error, :not_found} = Zeroconf.cancel(ctx.zc, ref)
+
+    # Events emitted after expiry must not be delivered and no second :timeout arrives.
+    late_inst = %Instance{
+      name: "AfterExp",
+      type: "_http._tcp",
+      domain: "local",
+      interface_index: 2
+    }
+
+    :ok = fixture.emit_event(ctx, token, {:service_added, late_inst})
     refute_receive {^ref, _}, 80
+
+    Process.unlink(into_feeder)
+    Process.exit(into_feeder, :kill)
     Helpers.assert_clean_state(fixture, ctx)
 
     # 5. Explicit cancel suppresses later :timeout.
@@ -435,6 +492,21 @@ defmodule Zeroconf.Contract.Scenarios.Browsing do
       assert :ok = Zeroconf.cancel(ctx.zc, ref)
       Helpers.assert_clean_state(fixture, ctx)
     end
+  end
+
+  defp feed_periodic_services(_fixture, _ctx, _token, _prefix, _interval_ms, 0), do: :ok
+
+  defp feed_periodic_services(fixture, ctx, token, prefix, interval_ms, remaining) do
+    inst = %Instance{
+      name: "#{prefix}-#{remaining}",
+      type: "_http._tcp",
+      domain: "local",
+      interface_index: 2
+    }
+
+    _ = fixture.emit_event(ctx, token, {:service_added, inst})
+    Process.sleep(interval_ms)
+    feed_periodic_services(fixture, ctx, token, prefix, interval_ms, remaining - 1)
   end
 
   defp await_single_active_ref(zc) do

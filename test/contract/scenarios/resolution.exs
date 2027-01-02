@@ -206,28 +206,31 @@ defmodule Zeroconf.Contract.Scenarios.Resolution do
     {:ok, ctx} = fixture.start_server([])
     on_exit_fun.(fn -> fixture.stop_server(ctx) end)
 
-    ips = [
-      {:address_added, {192, 0, 2, 101}, 2},
-      {:address_added, {192, 0, 2, 102}, 2},
-      {:address_added, {192, 0, 2, 103}, 2}
-    ]
+    addr1 = {192, 0, 2, 101}
+    addr2 = {192, 0, 2, 102}
+    addr3 = {192, 0, 2, 103}
 
-    :ok = fixture.script_resolve_host(ctx, "slow.local", ips)
+    :ok =
+      fixture.script_resolve_host(ctx, "slow.local", [
+        {:address_added, addr1, 2},
+        {:address_added, addr2, 2},
+        {:address_added, addr3, 2}
+      ])
 
     t0 = System.monotonic_time(:millisecond)
 
     collected =
       ctx.zc
-      |> Zeroconf.resolve_host("slow.local", timeout: 60, family: :inet)
-      |> Stream.each(fn _ip -> Process.sleep(90) end)
+      |> Zeroconf.resolve_host("slow.local", timeout: 80, family: :inet)
+      |> Stream.each(fn _ip -> Process.sleep(110) end)
       |> Enum.to_list()
 
     elapsed = System.monotonic_time(:millisecond) - t0
 
-    # First item arrives before deadline; after 90ms consumer pause, deadline has
-    # expired so remaining buffered items are discarded rather than extending the window.
-    assert length(collected) <= 1
-    assert elapsed < 400
+    # addr1 arrives immediately before the 80ms deadline; after the 110ms consumer
+    # pause past expiry, buffered addr2 and addr3 must be discarded.
+    assert collected == [addr1]
+    assert elapsed < 450
     Helpers.assert_clean_state(fixture, ctx)
   end
 

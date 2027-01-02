@@ -115,6 +115,20 @@ defmodule Zeroconf.Contract.MockBackend do
     name = Keyword.fetch!(opts, :name)
     auto_rename = Keyword.get(opts, :auto_rename, false)
 
+    case MockDaemon.pop_script(state.daemon, {:stall_register_service, name}) do
+      {:ok, notify_pid} ->
+        token = make_ref()
+        send(notify_pid, {:stalled_registration, {:mock_reg_stall, self(), token, opts}})
+
+        {:pending, token,
+         %{state | pending: Map.put(state.pending, token, {:stalled_register_service, opts})}}
+
+      :default ->
+        do_register_service_immediate(opts, name, auto_rename, state)
+    end
+  end
+
+  defp do_register_service_immediate(opts, name, auto_rename, state) do
     case MockDaemon.pop_script(state.daemon, {:service_collision, name}) do
       {:ok, true} when not auto_rename ->
         {:error, :collision, state}
@@ -294,7 +308,15 @@ defmodule Zeroconf.Contract.MockBackend do
 
   @impl Zeroconf.Backend
   def cancel_pending(token, state) do
-    {:retired, %{state | pending: Map.delete(state.pending, token)}}
+    case Map.pop(state.pending, token) do
+      {{:stalled_register_service, _opts}, next_pending} ->
+        # Return {:ok, state} (not :retired) so Zeroconf.Server records `token`
+        # in `abandoned_pending` and cancels the late handle-bearing reply via `cancel/2`.
+        {:ok, %{state | pending: next_pending}}
+
+      {_other, next_pending} ->
+        {:retired, %{state | pending: next_pending}}
+    end
   end
 
   @impl Zeroconf.Backend
@@ -356,6 +378,13 @@ defmodule Zeroconf.Contract.MockBackend do
 
         {:ok, [{:pending_reply, token, reply}], %{state | pending: next_pending}}
     end
+  end
+
+  def handle_info({:contract_mock_release_reg_stall, token, opts}, state) do
+    {:ok, id, service, next_state} = alloc_service(opts, Keyword.fetch!(opts, :name), state)
+
+    {:ok, [{:pending_reply, token, {:service_registered, id, service}}],
+     %{next_state | pending: Map.delete(next_state.pending, token)}}
   end
 
   def handle_info({:contract_mock_reg_timeout, token}, state) do
@@ -435,6 +464,8 @@ defmodule Zeroconf.Contract.MockFixture do
       stall_registration: true,
       stall_resolve_address: true,
       supports_stalled_lookup: true,
+      supports_stalled_registration_late_reply: true,
+      tracks_server_abandoned_pending: true,
       dual_stack_coalescing: false,
       async_update_record_errors: false,
       observed_record_ttl: :integer,
@@ -489,6 +520,9 @@ defmodule Zeroconf.Contract.MockFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
+  def baseline_monitor_pids(_zc), do: []
+
+  @impl Zeroconf.Contract.Fixture
   def capture_handle(%{zc: zc}, ref) do
     {:ok, handle} = Helpers.backend_ref_for(zc, ref)
     {:captured, handle}
@@ -541,6 +575,17 @@ defmodule Zeroconf.Contract.MockFixture do
   @impl Zeroconf.Contract.Fixture
   def release_stalled_lookup(_ctx, {:mock_stall, zc, token, instance}, response) do
     send(zc, {:contract_mock_release_stall, token, instance, response})
+    :ok
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def script_stalled_register_service(%{daemon: daemon}, name, notify_pid) do
+    MockDaemon.put_script(daemon, {:stall_register_service, name}, notify_pid)
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def release_stalled_registration(_ctx, {:mock_reg_stall, zc, token, opts}) do
+    send(zc, {:contract_mock_release_reg_stall, token, opts})
     :ok
   end
 
