@@ -271,6 +271,7 @@ defmodule Zeroconf.Stream do
            ref: ref,
            relay_mon: relay_mon,
            stream_tag: stream_tag,
+           deadline: deadline,
            seen: seen
          } = state,
          family,
@@ -278,17 +279,17 @@ defmodule Zeroconf.Stream do
        ) do
     receive do
       {^stream_tag, ^ref, {:address_added, ip, _if_idx}} ->
-        if matches_family?(ip, family) and not MapSet.member?(seen, ip) do
-          {[ip], %{state | seen: MapSet.put(seen, ip)}}
+        if deadline_expired?(deadline) do
+          {:halt, state}
         else
-          {[], state}
+          maybe_emit_address(ip, family, seen, state)
         end
 
       {^stream_tag, ^ref, {:address_removed, _ip, _if_idx}} ->
-        {[], state}
+        if deadline_expired?(deadline), do: {:halt, state}, else: {[], state}
 
       {^stream_tag, ^ref, :all_for_now} ->
-        {[], state}
+        if deadline_expired?(deadline), do: {:halt, state}, else: {[], state}
 
       {^stream_tag, ^ref, :done} ->
         {:halt, state}
@@ -301,6 +302,14 @@ defmodule Zeroconf.Stream do
     after
       remaining ->
         {:halt, state}
+    end
+  end
+
+  defp maybe_emit_address(ip, family, seen, state) do
+    if matches_family?(ip, family) and not MapSet.member?(seen, ip) do
+      {[ip], %{state | seen: MapSet.put(seen, ip)}}
+    else
+      {[], state}
     end
   end
 
@@ -318,25 +327,24 @@ defmodule Zeroconf.Stream do
            ref: ref,
            relay_mon: relay_mon,
            stream_tag: stream_tag,
+           deadline: deadline,
            seen: seen
          } = state,
          remaining
        ) do
     receive do
       {^stream_tag, ^ref, {:record_added, %Record{} = record}} ->
-        key = record_dedup_key(record)
-
-        if MapSet.member?(seen, key) do
-          {[], state}
+        if deadline_expired?(deadline) do
+          {:halt, state}
         else
-          {[record], %{state | seen: MapSet.put(seen, key)}}
+          maybe_emit_record(record, seen, state)
         end
 
       {^stream_tag, ^ref, {:record_removed, _record}} ->
-        {[], state}
+        if deadline_expired?(deadline), do: {:halt, state}, else: {[], state}
 
       {^stream_tag, ^ref, :all_for_now} ->
-        {[], state}
+        if deadline_expired?(deadline), do: {:halt, state}, else: {[], state}
 
       {^stream_tag, ^ref, :done} ->
         {:halt, state}
@@ -349,6 +357,16 @@ defmodule Zeroconf.Stream do
     after
       remaining ->
         {:halt, state}
+    end
+  end
+
+  defp maybe_emit_record(record, seen, state) do
+    key = record_dedup_key(record)
+
+    if MapSet.member?(seen, key) do
+      {[], state}
+    else
+      {[record], %{state | seen: MapSet.put(seen, key)}}
     end
   end
 
@@ -391,8 +409,12 @@ defmodule Zeroconf.Stream do
   defp relay_receive(enumerator, enum_mon, target_mon, stream_tag, deadline, remaining) do
     receive do
       {:zeroconf, ref, event} ->
-        send(enumerator, {stream_tag, ref, event})
-        relay_loop(enumerator, enum_mon, target_mon, stream_tag, deadline)
+        if deadline_expired?(deadline) do
+          :ok
+        else
+          send(enumerator, {stream_tag, ref, event})
+          relay_loop(enumerator, enum_mon, target_mon, stream_tag, deadline)
+        end
 
       {:DOWN, ^enum_mon, :process, ^enumerator, _reason} ->
         :ok
@@ -433,6 +455,9 @@ defmodule Zeroconf.Stream do
   defp deadline_for(ms) when is_integer(ms) and ms >= 0 do
     System.monotonic_time(:millisecond) + ms
   end
+
+  defp deadline_expired?(:infinity), do: false
+  defp deadline_expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
 
   defp remaining_ms(:infinity), do: :infinity
 

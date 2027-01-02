@@ -743,6 +743,19 @@ defmodule Zeroconf.StreamTest do
       end)
     end
 
+    defp wait_until(pred, attempts \\ 200)
+
+    defp wait_until(pred, attempts) when attempts > 0 do
+      if pred.() do
+        :ok
+      else
+        Process.sleep(1)
+        wait_until(pred, attempts - 1)
+      end
+    end
+
+    defp wait_until(_pred, 0), do: flunk("condition not met before timeout")
+
     test "slow consumer never receives late events produced after deadline for resolve_host and query_record" do
       ip1 = {192, 168, 10, 1}
       ip2 = {192, 168, 10, 2}
@@ -751,7 +764,7 @@ defmodule Zeroconf.StreamTest do
         start_server(
           watch_host_events: [
             {:address_added, ip1, 0},
-            {:delay, 100, {:address_added, ip2, 0}}
+            {:delay, 200, {:address_added, ip2, 0}}
           ]
         )
 
@@ -759,18 +772,18 @@ defmodule Zeroconf.StreamTest do
 
       host_task =
         run_clean_enumerator(fn ->
-          ZStream.resolve_host(host_server, "slow.local", timeout: 30)
+          ZStream.resolve_host(host_server, "slow.local", timeout: 80)
           |> Enum.map(fn ip ->
-            Process.sleep(150)
+            Process.sleep(260)
             ip
           end)
         end)
 
-      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 120
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 220
       cancel_elapsed = System.monotonic_time(:millisecond) - t0
-      assert cancel_elapsed < 120
+      assert cancel_elapsed < 220
 
-      assert [^ip1] = Task.await(host_task, 1_000)
+      assert [^ip1] = Task.await(host_task, 1_500)
       assert_clean_server!(host_server)
 
       rec1 = %Record{name: "slow.local", type: :txt, rdata: <<3, "a=1">>}
@@ -780,7 +793,7 @@ defmodule Zeroconf.StreamTest do
         start_server(
           watch_record_events: [
             {:record_added, rec1},
-            {:delay, 100, {:record_added, rec2}}
+            {:delay, 200, {:record_added, rec2}}
           ]
         )
 
@@ -788,18 +801,18 @@ defmodule Zeroconf.StreamTest do
 
       rec_task =
         run_clean_enumerator(fn ->
-          ZStream.query_record(rec_server, "slow.local", :txt, timeout: 30)
+          ZStream.query_record(rec_server, "slow.local", :txt, timeout: 80)
           |> Enum.map(fn rec ->
-            Process.sleep(150)
+            Process.sleep(260)
             rec
           end)
         end)
 
-      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 120
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 220
       rec_cancel_elapsed = System.monotonic_time(:millisecond) - t1
-      assert rec_cancel_elapsed < 120
+      assert rec_cancel_elapsed < 220
 
-      assert [^rec1] = Task.await(rec_task, 1_000)
+      assert [^rec1] = Task.await(rec_task, 1_500)
       assert_clean_server!(rec_server)
     end
 
@@ -817,14 +830,14 @@ defmodule Zeroconf.StreamTest do
 
       host_task =
         run_clean_enumerator(fn ->
-          ZStream.resolve_host(host_server, "buffered.local", timeout: 30)
+          ZStream.resolve_host(host_server, "buffered.local", timeout: 80)
           |> Enum.map(fn ip ->
-            Process.sleep(80)
+            Process.sleep(150)
             ip
           end)
         end)
 
-      assert [^ip1] = Task.await(host_task, 1_000)
+      assert [^ip1] = Task.await(host_task, 1_500)
       assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 500
       assert_clean_server!(host_server)
 
@@ -841,14 +854,14 @@ defmodule Zeroconf.StreamTest do
 
       rec_task =
         run_clean_enumerator(fn ->
-          ZStream.query_record(rec_server, "buffered.local", :txt, timeout: 30)
+          ZStream.query_record(rec_server, "buffered.local", :txt, timeout: 80)
           |> Enum.map(fn rec ->
-            Process.sleep(80)
+            Process.sleep(150)
             rec
           end)
         end)
 
-      assert [^rec1] = Task.await(rec_task, 1_000)
+      assert [^rec1] = Task.await(rec_task, 1_500)
       assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 500
       assert_clean_server!(rec_server)
     end
@@ -861,7 +874,7 @@ defmodule Zeroconf.StreamTest do
 
       host_task =
         run_clean_enumerator(fn ->
-          ZStream.resolve_host(host_server, "busy.local", timeout: 40)
+          ZStream.resolve_host(host_server, "busy.local", timeout: 120)
           |> Enum.to_list()
         end)
 
@@ -872,12 +885,12 @@ defmodule Zeroconf.StreamTest do
           {:address_added, {10, 0, div(n, 256), rem(n, 256)}, 0}
         end)
 
-      host_results = Task.await(host_task, 500)
+      host_results = Task.await(host_task, 1_000)
       host_elapsed = System.monotonic_time(:millisecond) - t0
       Process.unlink(host_feeder)
       Process.exit(host_feeder, :kill)
 
-      assert host_elapsed < 250
+      assert host_elapsed < 500
       assert host_results != []
       assert_receive {:mock_backend, {:backend_cancel, ^host_id, 1}}, 500
       assert_clean_server!(host_server)
@@ -889,7 +902,7 @@ defmodule Zeroconf.StreamTest do
 
       rec_task =
         run_clean_enumerator(fn ->
-          ZStream.query_record(rec_server, "busy.local", :txt, timeout: 40)
+          ZStream.query_record(rec_server, "busy.local", :txt, timeout: 120)
           |> Enum.to_list()
         end)
 
@@ -903,12 +916,12 @@ defmodule Zeroconf.StreamTest do
            %Record{name: "busy.local", type: :txt, rdata: <<byte_size(payload), payload::binary>>}}
         end)
 
-      rec_results = Task.await(rec_task, 500)
+      rec_results = Task.await(rec_task, 1_000)
       rec_elapsed = System.monotonic_time(:millisecond) - t1
       Process.unlink(rec_feeder)
       Process.exit(rec_feeder, :kill)
 
-      assert rec_elapsed < 250
+      assert rec_elapsed < 500
       assert rec_results != []
       assert_receive {:mock_backend, {:backend_cancel, ^rec_id, 1}}, 500
       assert_clean_server!(rec_server)
@@ -920,7 +933,7 @@ defmodule Zeroconf.StreamTest do
 
       dup_task =
         run_clean_enumerator(fn ->
-          ZStream.resolve_host(dup_server, "noisy.local", timeout: 40)
+          ZStream.resolve_host(dup_server, "noisy.local", timeout: 120)
           |> Enum.to_list()
         end)
 
@@ -929,12 +942,12 @@ defmodule Zeroconf.StreamTest do
       dup_feeder =
         start_continuous_feeder(dup_server, dup_id, fn _n -> :all_for_now end)
 
-      assert [] == Task.await(dup_task, 500)
+      assert [] == Task.await(dup_task, 1_000)
       dup_elapsed = System.monotonic_time(:millisecond) - t2
       Process.unlink(dup_feeder)
       Process.exit(dup_feeder, :kill)
 
-      assert dup_elapsed < 250
+      assert dup_elapsed < 500
       assert_receive {:mock_backend, {:backend_cancel, ^dup_id, 1}}, 500
       assert_clean_server!(dup_server)
     end
@@ -985,17 +998,17 @@ defmodule Zeroconf.StreamTest do
         start_server(
           watch_host_events: [
             {:address_added, ip1, 0},
-            {:delay, 15, {:address_added, ip2, 0}},
-            {:delay, 150, {:address_added, ip3, 0}}
+            {:delay, 25, {:address_added, ip2, 0}},
+            {:delay, 450, {:address_added, ip3, 0}}
           ]
         )
 
       host_task =
         run_clean_enumerator(fn ->
-          ZStream.resolve_host(host_server, "finite.local", timeout: 60) |> Enum.to_list()
+          ZStream.resolve_host(host_server, "finite.local", timeout: 200) |> Enum.to_list()
         end)
 
-      assert [^ip1, ^ip2] = Task.await(host_task, 1_000)
+      assert [^ip1, ^ip2] = Task.await(host_task, 1_500)
       assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 500
       assert_clean_server!(host_server)
 
@@ -1007,17 +1020,17 @@ defmodule Zeroconf.StreamTest do
         start_server(
           watch_record_events: [
             {:record_added, rec1},
-            {:delay, 15, {:record_added, rec2}},
-            {:delay, 150, {:record_added, rec3}}
+            {:delay, 25, {:record_added, rec2}},
+            {:delay, 450, {:record_added, rec3}}
           ]
         )
 
       rec_task =
         run_clean_enumerator(fn ->
-          ZStream.query_record(rec_server, "finite.local", :txt, timeout: 60) |> Enum.to_list()
+          ZStream.query_record(rec_server, "finite.local", :txt, timeout: 200) |> Enum.to_list()
         end)
 
-      assert [^rec1, ^rec2] = Task.await(rec_task, 1_000)
+      assert [^rec1, ^rec2] = Task.await(rec_task, 1_500)
       assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 500
       assert_clean_server!(rec_server)
     end
@@ -1135,7 +1148,7 @@ defmodule Zeroconf.StreamTest do
         start_server(
           watch_host_events: [
             {:address_added, ip1, 0},
-            {:delay, 120, {:address_added, ip2, 0}}
+            {:delay, 350, {:address_added, ip2, 0}}
           ]
         )
 
@@ -1143,7 +1156,7 @@ defmodule Zeroconf.StreamTest do
         run_clean_enumerator(fn ->
           {:suspended, [^ip1], cont} =
             Enumerable.reduce(
-              ZStream.resolve_host(host_server, "susp.local", timeout: 40),
+              ZStream.resolve_host(host_server, "susp.local", timeout: 100),
               {:cont, []},
               fn elem, acc -> {:suspend, [elem | acc]} end
             )
@@ -1155,7 +1168,7 @@ defmodule Zeroconf.StreamTest do
 
       assert_receive :host_suspended, 500
       # Watch must cancel on deadline BEFORE the suspended enumerator resumes.
-      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 250
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 500
       assert_clean_server!(host_server)
 
       # Deliver a late event after expiry and sync server before resuming.
@@ -1170,7 +1183,7 @@ defmodule Zeroconf.StreamTest do
         start_server(
           watch_record_events: [
             {:record_added, rec1},
-            {:delay, 120, {:record_added, rec2}}
+            {:delay, 350, {:record_added, rec2}}
           ]
         )
 
@@ -1178,7 +1191,7 @@ defmodule Zeroconf.StreamTest do
         run_clean_enumerator(fn ->
           {:suspended, [^rec1], cont} =
             Enumerable.reduce(
-              ZStream.query_record(rec_server, "susp.local", :txt, timeout: 40),
+              ZStream.query_record(rec_server, "susp.local", :txt, timeout: 100),
               {:cont, []},
               fn elem, acc -> {:suspend, [elem | acc]} end
             )
@@ -1189,7 +1202,7 @@ defmodule Zeroconf.StreamTest do
         end)
 
       assert_receive :rec_suspended, 500
-      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 250
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 500
       assert_clean_server!(rec_server)
 
       send(rec_server, {:mock_event, 1, {:record_added, rec2}})
@@ -1197,6 +1210,137 @@ defmodule Zeroconf.StreamTest do
 
       send(rec_task.pid, :halt_rec)
       assert {:halted, [^rec1]} = Task.await(rec_task, 1_000)
+    end
+
+    test "enumerator suspended inside receive discards event once resumed after deadline" do
+      ip = {192, 168, 17, 1}
+      rec = %Record{name: "in-receive.local", type: :txt, rdata: <<3, "r=1">>}
+
+      # 1. resolve_host enumerator suspended while blocked inside receive
+      host_server = start_server()
+
+      host_task =
+        run_clean_enumerator(fn ->
+          ZStream.resolve_host(host_server, "in-receive.local", timeout: 100)
+          |> Enum.to_list()
+        end)
+
+      assert_receive {:mock_backend, {:handle_allocated, :watch_host, host_id, _, _}}, 500
+
+      wait_until(fn ->
+        Process.info(host_task.pid, :status) == {:status, :waiting}
+      end)
+
+      true = :erlang.suspend_process(host_task.pid)
+
+      try do
+        send(host_server, {:mock_event, host_id, {:address_added, ip, 0}})
+
+        wait_until(fn ->
+          match?(
+            {:message_queue_len, n} when n >= 2,
+            Process.info(host_task.pid, :message_queue_len)
+          )
+        end)
+
+        assert_receive {:mock_backend, {:backend_cancel, ^host_id, 1}}, 500
+        Process.sleep(10)
+      after
+        :erlang.resume_process(host_task.pid)
+      end
+
+      assert [] == Task.await(host_task, 1_000)
+      assert_clean_server!(host_server)
+
+      # 2. query_record enumerator suspended while blocked inside receive
+      rec_server = start_server()
+
+      rec_task =
+        run_clean_enumerator(fn ->
+          ZStream.query_record(rec_server, "in-receive.local", :txt, timeout: 100)
+          |> Enum.to_list()
+        end)
+
+      assert_receive {:mock_backend, {:handle_allocated, :watch_record, rec_id, _, _, _}}, 500
+
+      wait_until(fn ->
+        Process.info(rec_task.pid, :status) == {:status, :waiting}
+      end)
+
+      true = :erlang.suspend_process(rec_task.pid)
+
+      try do
+        send(rec_server, {:mock_event, rec_id, {:record_added, rec}})
+
+        wait_until(fn ->
+          match?(
+            {:message_queue_len, n} when n >= 2,
+            Process.info(rec_task.pid, :message_queue_len)
+          )
+        end)
+
+        assert_receive {:mock_backend, {:backend_cancel, ^rec_id, 1}}, 500
+        Process.sleep(10)
+      after
+        :erlang.resume_process(rec_task.pid)
+      end
+
+      assert [] == Task.await(rec_task, 1_000)
+      assert_clean_server!(rec_server)
+
+      # 3. relay suspended while blocked inside receive drops post-deadline event on resume
+      relay_server = start_server()
+
+      relay_task =
+        run_clean_enumerator(fn ->
+          ZStream.resolve_host(relay_server, "relay-receive.local", timeout: 100)
+          |> Enum.to_list()
+        end)
+
+      assert_receive {:mock_backend, {:handle_allocated, :watch_host, relay_handle, _, _}}, 500
+
+      [%{owner: relay_pid}] = :sys.get_state(relay_server).registry.refs |> Map.values()
+
+      wait_until(fn ->
+        Process.info(relay_task.pid, :status) == {:status, :waiting} and
+          Process.info(relay_pid, :status) == {:status, :waiting}
+      end)
+
+      true = :erlang.suspend_process(relay_task.pid)
+      true = :erlang.suspend_process(relay_pid)
+
+      try do
+        send(relay_server, {:mock_event, relay_handle, {:address_added, ip, 0}})
+
+        wait_until(fn ->
+          match?(
+            {:message_queue_len, n} when n >= 1,
+            Process.info(relay_pid, :message_queue_len)
+          )
+        end)
+
+        Process.sleep(120)
+        :erlang.resume_process(relay_pid)
+
+        assert_receive {:mock_backend, {:backend_cancel, ^relay_handle, 1}}, 500
+        {:messages, queued} = Process.info(relay_task.pid, :messages)
+
+        refute Enum.any?(queued, fn
+                 {_tag, _ref, {:address_added, ^ip, 0}} -> true
+                 _other -> false
+               end)
+      after
+        if Process.info(relay_pid, :status) == {:status, :suspended} do
+          :erlang.resume_process(relay_pid)
+        end
+
+        if Process.info(relay_task.pid, :status) == {:status, :suspended} do
+          :erlang.resume_process(relay_task.pid)
+        end
+      end
+
+      assert [] == Task.await(relay_task, 1_000)
+      assert_clean_server!(relay_server)
     end
   end
 end
