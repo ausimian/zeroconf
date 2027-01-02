@@ -59,7 +59,17 @@ defmodule Zeroconf.Backend do
   @typedoc "Error returned by publishing callbacks; `:collision` indicates a name/record conflict."
   @type publish_error :: :collision | Error.t()
 
-  @typedoc "Event payloads routed to the owning process as `{ref, event}`."
+  @typedoc """
+  Internal backend event payloads emitted from `c:handle_info/2`.
+
+  `:all_for_now` and `:done` are used internally for finite host/record
+  resolution (`Zeroconf.resolve_host/3`, `Zeroconf.query_record/4`) and are
+  suppressed by `Zeroconf.Server` for public continuous discovery
+  (`browse_services/3`, `browse_service_types/2`, `browse_domains/2`,
+  `watch_record/4`). When a finite `into: pid` discovery `:timeout` expires,
+  `Zeroconf.Server` retires the handle and delivers `{ref, :timeout}` to the
+  owner directly.
+  """
   @type event ::
           {:service_added, Instance.t()}
           | {:service_removed, Instance.t()}
@@ -110,16 +120,17 @@ defmodule Zeroconf.Backend do
     * `{:terminal_event, handle, event}` — final event for a handle that the
       backend or daemon has permanently retired (for example a late name
       collision or a failed browse/watch). `event` must be a terminal payload
-      (`{:error, %Zeroconf.Error{}}` or `:done`) so continuous discovery
-      streams always observe handle retirement and never wait indefinitely
-      after a retired handle. `Zeroconf.Server` delivers `{ref, event}` at
-      most once to the owner, removes `ref` from `Zeroconf.Machine.Registry`,
-      demonitors the owner when its last handle retires (keeping the monitor
-      while other handles remain live), and drops any subsequent
-      `{:event, handle, _}` or `{:terminal_event, handle, _}` for that retired
-      handle. Because the backend has already freed `handle`, `Zeroconf.Server`
-      does **not** invoke `c:cancel/2` on terminal retirement or on a
-      subsequent `Zeroconf.cancel/2` (which returns `{:error, :not_found}`).
+      (`{:error, %Zeroconf.Error{}}` for failures, or `:done` for finite host
+      and record queries). `Zeroconf.Server` delivers `{ref, event}` at most
+      once to the owner (suppressing `:done` on public continuous discovery
+      handles), removes `ref` from `Zeroconf.Machine.Registry`, cancels any
+      active watch expiry timer, demonitors the owner when its last handle
+      retires (keeping the monitor while other handles remain live), and drops
+      any subsequent `{:event, handle, _}` or `{:terminal_event, handle, _}`
+      for that retired handle. Because the backend has already freed `handle`,
+      `Zeroconf.Server` does **not** invoke `c:cancel/2` on terminal retirement
+      or on a subsequent `Zeroconf.cancel/2` (which returns
+      `{:error, :not_found}`).
     * `{:pending_reply, token, result}` — completion of an in-flight
       asynchronous request started with `{:pending, token, state}`.
     * `{:pending_retired, token}` — notification that a previously cancelled

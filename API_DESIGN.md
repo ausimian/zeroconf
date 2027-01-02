@@ -222,38 +222,52 @@ unrelated subnets.
 
 All four continuous discovery functions (`browse_services/3`,
 `browse_service_types/2`, `browse_domains/2`, and `watch_record/4`) share the
-same two delivery modes:
+same two delivery modes, accept an optional absolute `timeout:` (`:infinity` by
+default, or `0..0xFFFF_FFFF` milliseconds), and exclude internal daemon batch
+markers (`:all_for_now` and `:done`) from public events (which never end a
+continuous discovery watch):
 
 1. **Default lazy stream (`:into` omitted)** — validates options eagerly up
    front (raising `%Zeroconf.Error{reason: :invalid_option}` on invalid,
    unknown, or duplicate options) and returns a lazy `Stream.resource/3` of
    event payloads (not `{ref, event}` tuples). No subscription is opened until
-   enumeration starts; re-enumerating opens a fresh independent subscription;
-   streams keep listening across `:all_for_now`, clean up promptly on early
-   halt (`Enum.take/2`), consumer exception, or enumerator exit without
-   disturbing unrelated mailbox messages, and raise `%Zeroconf.Error{}` on
-   startup failure, runtime `{:error, %Zeroconf.Error{}}` events, or server
-   disconnect.
+   enumeration starts; re-enumerating opens a fresh independent subscription.
+   With a finite `:timeout`, one monotonic deadline starts on enumeration and
+   covers both watch setup and consumption (never reset by arriving events):
+   `timeout: 0` yields `[]` immediately without opening a watch, and expiry
+   ends the stream normally without yielding `:timeout` or raising while
+   cancelling the backend watch promptly even if the consumer is paused.
+   Streams clean up promptly on early halt (`Enum.take/2`), consumer exception,
+   or enumerator exit without disturbing unrelated mailbox messages, and raise
+   `%Zeroconf.Error{}` on startup failure (other than finite `:timeout`
+   expiry), runtime `{:error, %Zeroconf.Error{}}` events, or server disconnect.
 2. **Immediate message subscription (`into: pid`)** — validates `:into` is a
    `pid()` (returning `{:error, %Zeroconf.Error{reason: :invalid_option}}` if
    `:into` or another option is invalid), subscribes immediately on
    `Zeroconf.Server` with `pid` as the monitored owner, and returns
-   `{:ok, ref}` or `{:error, %Zeroconf.Error{}}`. The recipient `pid` receives
-   `{ref, event}` messages until `Zeroconf.cancel(zc, ref)` is called or `pid`
-   exits. Passing `:owner` on public discovery functions is rejected; use
-   `:into` instead (`:owner` remains for publishing and low-level
+   `{:ok, ref}` or `{:error, %Zeroconf.Error{}}`. With a finite `:timeout`, one
+   monotonic deadline starts at the call and covers both setup and active
+   subscription lifetime (never reset by arriving events): setup failures
+   (including `timeout: 0` or setup deadline expiry) return
+   `{:error, %Zeroconf.Error{}}` without returning a `ref` or sending
+   `{ref, :timeout}`; once `{:ok, ref}` is returned, expiry cancels the backend
+   watch, releases ownership tracking, and delivers `{ref, :timeout}` once to
+   `pid` (after which `Zeroconf.cancel(zc, ref)` returns `{:error, :not_found}`).
+   The recipient `pid` receives `{ref, event}` messages until
+   `Zeroconf.cancel(zc, ref)` is called, the deadline expires, a terminal error
+   occurs, or `pid` exits. Passing `:owner` on public discovery functions is
+   rejected; use `:into` instead (`:owner` remains for publishing and low-level
    `Zeroconf.Server` calls).
 
 ```elixir
-# Default lazy streams (yield event payloads directly)
-Zeroconf.browse_services(zc, "_http._tcp", domain: "local", interface_index: 0)
-|> Enum.take(5)
+# Default lazy streams (yield event payloads directly; never yield :all_for_now or :done)
+Zeroconf.browse_services(zc, "_http._tcp", domain: "local", interface_index: 0, timeout: 3_000)
+|> Enum.to_list()
 # Yields:
 #   {:service_added, %Zeroconf.Instance{}}
 #   {:service_removed, %Zeroconf.Instance{}}
-#   :all_for_now
 
-Zeroconf.browse_service_types(zc, domain: "local", interface_index: 0)
+Zeroconf.browse_service_types(zc, domain: "local", interface_index: 0, timeout: :infinity)
 # Yields {:service_type_added | :service_type_removed, type, domain, interface_index}
 
 Zeroconf.browse_domains(zc, type: :browse, interface_index: 0) # or type: :register
@@ -263,11 +277,17 @@ Zeroconf.watch_record(zc, "myalias.local", :txt, class: :in, interface_index: 0)
 # Yields {:record_added | :record_removed, %Zeroconf.Record{}}
 
 # Immediate message subscriptions (for GenServer handle_info/2)
-{:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", domain: "local", interface_index: 0, into: self())
+{:ok, ref} =
+  Zeroconf.browse_services(zc, "_http._tcp",
+    domain: "local",
+    interface_index: 0,
+    timeout: 3_000,
+    into: self()
+  )
 # Messages delivered to recipient pid:
 #   {ref, {:service_added, %Zeroconf.Instance{}}}
 #   {ref, {:service_removed, %Zeroconf.Instance{}}}
-#   {ref, :all_for_now}
+#   {ref, :timeout}
 #   {ref, {:error, %Zeroconf.Error{}}}
 :ok = Zeroconf.cancel(zc, ref)
 

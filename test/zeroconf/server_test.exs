@@ -355,8 +355,11 @@ defmodule Zeroconf.ServerTest do
       send(server, {:mock_event, b_id, {:service_added, inst}})
       assert_receive {^ref, {:service_added, ^inst}}
 
-      send(server, {:mock_events, [{:event, b_id, :all_for_now}]})
-      assert_receive {^ref, :all_for_now}
+      send(server, {:mock_events, [{:event, b_id, :all_for_now}, {:event, b_id, :done}]})
+      send(server, {:mock_event, b_id, {:service_removed, inst}})
+      assert_receive {^ref, {:service_removed, ^inst}}
+      refute_receive {^ref, :all_for_now}, 20
+      refute_receive {^ref, :done}, 20
 
       assert :ok = Server.cancel(server, ref)
       assert_receive {:mock_backend, {:backend_cancel, ^b_id, 1}}
@@ -2379,8 +2382,8 @@ defmodule Zeroconf.ServerTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
                Server.browse_services(server, "_http._tcp", subtype: "_admin")
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :timeout}}} =
-               Server.browse_service_types(server, timeout: 100)
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :family}}} =
+               Server.browse_service_types(server, family: :inet)
 
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :domain}}} =
                Server.browse_domains(server, domain: "local")
@@ -2492,6 +2495,367 @@ defmodule Zeroconf.ServerTest do
       refute_receive {:mock_backend, {:browse_services, _, _}}
 
       assert :ok = Server.cancel(server, rec_ref)
+    end
+  end
+
+  describe "continuous discovery deadlines and batch marker suppression" do
+    test "suppresses :all_for_now and :done on all four discovery ops while preserving them for watch_host and watch_record_until" do
+      server = start_server()
+      inst1 = %Instance{name: "First", type: "_http._tcp", domain: "local", interface_index: 0}
+      inst2 = %Instance{name: "Second", type: "_http._tcp", domain: "local", interface_index: 0}
+      rec1 = %Record{name: "app.local", type: :txt, rdata: <<3, "a=1">>}
+      rec2 = %Record{name: "app.local", type: :txt, rdata: <<3, "a=2">>}
+
+      assert {:ok, s_ref} = Server.browse_services(server, "_http._tcp")
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, s_id}}
+
+      assert {:ok, t_ref} = Server.browse_service_types(server)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_service_types, t_id}}
+
+      assert {:ok, d_ref} = Server.browse_domains(server)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_domains, d_id}}
+
+      assert {:ok, w_ref} = Server.watch_record(server, "app.local", :txt)
+      assert_receive {:mock_backend, {:handle_allocated, :watch_record, w_id, _, _, _}}
+
+      # Multiple :all_for_now and :done markers are never delivered and never end the watch
+      send(
+        server,
+        {:mock_events,
+         [
+           {:event, s_id, {:service_added, inst1}},
+           {:event, s_id, :all_for_now},
+           {:event, s_id, :done},
+           {:event, s_id, :all_for_now},
+           {:event, s_id, {:service_added, inst2}},
+           {:event, t_id, :all_for_now},
+           {:event, t_id, :done},
+           {:event, t_id, {:service_type_added, "_http._tcp", "local", 0}},
+           {:event, d_id, :all_for_now},
+           {:event, d_id, :done},
+           {:event, d_id, {:domain_added, "local", 0}},
+           {:event, w_id, {:record_added, rec1}},
+           {:event, w_id, :all_for_now},
+           {:event, w_id, :done},
+           {:event, w_id, {:record_added, rec2}}
+         ]}
+      )
+
+      assert_receive {^s_ref, {:service_added, ^inst1}}
+      assert_receive {^s_ref, {:service_added, ^inst2}}
+      assert_receive {^t_ref, {:service_type_added, "_http._tcp", "local", 0}}
+      assert_receive {^d_ref, {:domain_added, "local", 0}}
+      assert_receive {^w_ref, {:record_added, ^rec1}}
+      assert_receive {^w_ref, {:record_added, ^rec2}}
+
+      # Internal watch_host and watch_record_until still preserve :all_for_now and :done
+      assert {:ok, h_ref} = Server.watch_host(server, "app.local")
+      assert_receive {:mock_backend, {:handle_allocated, :watch_host, h_id, _, _}}
+
+      assert {:ok, q_ref} =
+               Server.watch_record_until(server, "app.local", :txt, [], :infinity)
+
+      assert_receive {:mock_backend, {:handle_allocated, :watch_record, q_id, _, _, _}}
+
+      send(
+        server,
+        {:mock_events,
+         [
+           {:event, h_id, :all_for_now},
+           {:event, h_id, :done},
+           {:event, q_id, :all_for_now},
+           {:event, q_id, :done}
+         ]}
+      )
+
+      assert_receive {^h_ref, :all_for_now}
+      assert_receive {^h_ref, :done}
+      assert_receive {^q_ref, :all_for_now}
+      assert_receive {^q_ref, :done}
+
+      for ref <- [s_ref, t_ref, d_ref, w_ref, h_ref, q_ref] do
+        assert :ok = Server.cancel(server, ref)
+      end
+
+      refute_event(30)
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.handle_meta == %{}
+    end
+
+    test "timeout: 0 deterministically fails setup with :timeout without opening backend handles or sending {ref, :timeout}" do
+      for pending_ops <- [
+            [],
+            [:browse_services, :browse_service_types, :browse_domains, :watch_record]
+          ] do
+        server = start_server(pending_ops: pending_ops)
+
+        assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+                 Server.browse_services(server, "_http._tcp", timeout: 0)
+
+        assert {:error, %Error{reason: :timeout, detail: :browse_service_types}} =
+                 Server.browse_service_types(server, timeout: 0)
+
+        assert {:error, %Error{reason: :timeout, detail: :browse_domains}} =
+                 Server.browse_domains(server, timeout: 0)
+
+        assert {:error, %Error{reason: :timeout, detail: :watch_record}} =
+                 Server.watch_record(server, "app.local", :txt, timeout: 0)
+
+        refute_receive {:mock_backend, {:browse_services, _, _}}, 20
+        refute_receive {:mock_backend, {:browse_service_types, _}}, 20
+        refute_receive {:mock_backend, {:browse_domains, _}}, 20
+        refute_receive {:mock_backend, {:watch_record, _, _, _}}, 20
+        refute_event(30)
+
+        state = :sys.get_state(server)
+        assert state.registry.refs == %{}
+        assert state.handle_meta == %{}
+      end
+    end
+
+    test "one monotonic deadline covers async setup plus active lifetime and never resets on events" do
+      server = start_server(pending_ops: [:browse_services])
+      inst = %Instance{name: "Busy", type: "_http._tcp", domain: "local", interface_index: 0}
+
+      test_pid = self()
+      t0 = System.monotonic_time(:millisecond)
+
+      task =
+        Task.async(fn ->
+          Server.browse_services(server, "_http._tcp", owner: test_pid, timeout: 140)
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, token, opts}}, 500
+      # :timeout is not leaked into backend opts; :deadline is propagated
+      refute Keyword.has_key?(opts |> elem(1), :timeout)
+      assert is_integer(opts |> elem(1) |> Keyword.fetch!(:deadline))
+
+      # Consume 60ms during setup before completing handle
+      Process.sleep(60)
+      send(server, {:mock_pending_reply, token, {:handle, :async_browse_1}})
+      assert {:ok, ref} = Task.await(task, 500)
+
+      # Flood events during remaining ~80ms; deadline must not reset
+      feeder =
+        spawn_link(fn ->
+          Stream.iterate(1, &(&1 + 1))
+          |> Enum.each(fn _ ->
+            send(server, {:mock_event, :async_browse_1, {:service_added, inst}})
+            Process.sleep(5)
+          end)
+        end)
+
+      assert_receive {^ref, :timeout}, 400
+      elapsed = System.monotonic_time(:millisecond) - t0
+      Process.unlink(feeder)
+      Process.exit(feeder, :kill)
+
+      assert elapsed >= 120
+      assert elapsed < 350
+
+      assert_receive {:mock_backend, {:backend_cancel, :async_browse_1, 1}}, 200
+      assert {:error, :not_found} = Server.cancel(server, ref)
+
+      # Drain any pre-timeout service_added events and ensure no second :timeout arrives
+      drain_service_added = fn loop ->
+        receive do
+          {^ref, {:service_added, ^inst}} -> loop.(loop)
+          {^ref, :timeout} -> flunk("duplicate :timeout received")
+        after
+          50 -> :ok
+        end
+      end
+
+      drain_service_added.(drain_service_added)
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+      assert state.handle_meta == %{}
+    end
+
+    test "setup timeout returns {:error, %Error{reason: :timeout}} without sending {ref, :timeout}" do
+      server = start_server(pending_ops: [:browse_services])
+
+      assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+               Server.browse_services(server, "_http._tcp", timeout: 40)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, token, _}}, 200
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^token, 1}}, 200
+      refute_event(80)
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.handle_meta == %{}
+    end
+
+    test "guards against post-expiry event delivery when event arrives before handle timeout message" do
+      server = start_server()
+      inst = %Instance{name: "LateEvent", type: "_http._tcp", domain: "local", interface_index: 0}
+
+      assert {:ok, ref} = Server.browse_services(server, "_http._tcp", timeout: 40)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id}}
+
+      # Suspend server, queue a backend event FIRST, wait past the 40ms deadline, then resume.
+      # The queued backend event is processed ahead of {:zeroconf_handle_timeout, ref} and must
+      # trigger expiry with {ref, :timeout} instead of delivering the post-deadline event.
+      :sys.suspend(server)
+      send(server, {:mock_event, id, {:service_added, inst}})
+      Process.sleep(80)
+      :sys.resume(server)
+
+      assert_receive {^ref, :timeout}, 500
+      assert_receive {:mock_backend, {:backend_cancel, ^id, 1}}, 500
+      refute_receive {^ref, {:service_added, ^inst}}, 50
+      refute_receive {^ref, :timeout}, 50
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+      assert state.handle_meta == %{}
+    end
+
+    test "explicit cancel, owner death, and terminal backend error prevent later {ref, :timeout}" do
+      server = start_server()
+      err = Error.new(:daemon_error, :fatal)
+
+      # 1. Explicit cancel
+      assert {:ok, r_cancel} = Server.browse_services(server, "_http._tcp", timeout: 60)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id_cancel}}
+      assert :ok = Server.cancel(server, r_cancel)
+      assert_receive {:mock_backend, {:backend_cancel, ^id_cancel, 1}}
+
+      # 2. Owner death
+      owner = spawn(fn -> Process.sleep(:infinity) end)
+
+      assert {:ok, _r_down} =
+               Server.browse_domains(server, owner: owner, timeout: 60)
+
+      assert_receive {:mock_backend, {:handle_allocated, :browse_domains, id_down}}
+      Process.exit(owner, :kill)
+      assert_receive {:mock_backend, {:backend_cancel, ^id_down, 1}}, 200
+
+      # 3. Terminal backend error
+      assert {:ok, r_err} = Server.watch_record(server, "app.local", :txt, timeout: 60)
+      assert_receive {:mock_backend, {:handle_allocated, :watch_record, id_err, _, _, _}}
+      send(server, {:mock_terminal_event, id_err, {:error, err}})
+      assert_receive {^r_err, {:error, ^err}}, 200
+
+      # Wait past all 60ms deadlines: no :timeout messages and no extra cancels
+      refute_receive {_, :timeout}, 120
+      refute_receive {:mock_backend, {:backend_cancel, ^id_err, _}}, 20
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+      assert state.handle_meta == %{}
+    end
+
+    test "provisional handoff expiry buffers {ref, :timeout} for acking caller and discards on abandoned call" do
+      # 1. Caller acks handoff after expiry -> owner receives {ref, :timeout} once
+      server1 = start_server()
+      test_pid = self()
+
+      {owner1, _mon1} =
+        spawn_monitor(fn ->
+          receive do
+            {ref, :timeout} -> send(test_pid, {:owner1_timeout, ref})
+          end
+        end)
+
+      # Use raw :with_deadline_token so we control when :ack_handoff is sent
+      deadline1 = {:monotonic, System.monotonic_time(:millisecond) + 30, false}
+      token1 = make_ref()
+
+      assert {:zeroconf_handoff, ^token1, {:ok, ref1}} =
+               GenServer.call(
+                 server1,
+                 {:with_deadline_token, deadline1, token1,
+                  {:browse_services, "_http._tcp", [owner: owner1, timeout: 30]}}
+               )
+
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id1}}
+      # Wait for handle expiry BEFORE sending :ack_handoff
+      assert_receive {:mock_backend, {:backend_cancel, ^id1, 1}}, 300
+      refute_receive {:owner1_timeout, _}, 30
+
+      GenServer.cast(server1, {:ack_handoff, token1})
+      assert_receive {:owner1_timeout, ^ref1}, 300
+
+      state1 = :sys.get_state(server1)
+      assert state1.registry.refs == %{}
+      assert state1.handle_meta == %{}
+      assert state1.provisional_handoffs == %{}
+      assert state1.provisional_monitors == %{}
+
+      # 2. Caller abandons handoff after expiry -> owner receives nothing, backend cancelled once
+      server2 = start_server()
+
+      {owner2, _mon2} =
+        spawn_monitor(fn ->
+          receive do
+            msg -> send(test_pid, {:owner2_unexpected, msg})
+          end
+        end)
+
+      deadline2 = {:monotonic, System.monotonic_time(:millisecond) + 30, false}
+      token2 = make_ref()
+
+      assert {:zeroconf_handoff, ^token2, {:ok, _ref2}} =
+               GenServer.call(
+                 server2,
+                 {:with_deadline_token, deadline2, token2,
+                  {:browse_services, "_http._tcp", [owner: owner2, timeout: 30]}}
+               )
+
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id2}}
+      assert_receive {:mock_backend, {:backend_cancel, ^id2, 1}}, 300
+
+      GenServer.cast(server2, {:abandon_call, token2})
+      _ = :sys.get_state(server2)
+      refute_receive {:owner2_unexpected, _}, 50
+      refute_receive {:mock_backend, {:backend_cancel, ^id2, 2}}, 50
+
+      Process.exit(owner2, :kill)
+      state2 = :sys.get_state(server2)
+      assert state2.registry.refs == %{}
+      assert state2.handle_meta == %{}
+      assert state2.provisional_handoffs == %{}
+      assert state2.provisional_monitors == %{}
+    end
+
+    test "independent refs in the same owner have independent deadlines and shared monitor cleanup" do
+      server = start_server()
+      inst = %Instance{name: "StillAlive", type: "_ssh._tcp", domain: "local", interface_index: 0}
+
+      assert {:ok, ref1} = Server.browse_services(server, "_http._tcp", timeout: 50)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id1}}
+
+      assert {:ok, ref2} = Server.browse_services(server, "_ssh._tcp", timeout: 180)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id2}}
+
+      # ref1 expires first; ref2 keeps working and owner monitor stays active
+      assert_receive {^ref1, :timeout}, 300
+      assert_receive {:mock_backend, {:backend_cancel, ^id1, 1}}, 200
+      refute_receive {^ref2, :timeout}, 20
+
+      state_mid = :sys.get_state(server)
+      assert map_size(state_mid.registry.refs) == 1
+      assert map_size(state_mid.registry.monitors) == 1
+      assert map_size(state_mid.handle_meta) == 1
+
+      send(server, {:mock_event, id2, {:service_added, inst}})
+      assert_receive {^ref2, {:service_added, ^inst}}, 100
+
+      # ref2 expires later and releases the last owner monitor
+      assert_receive {^ref2, :timeout}, 400
+      assert_receive {:mock_backend, {:backend_cancel, ^id2, 1}}, 200
+
+      state_end = :sys.get_state(server)
+      assert state_end.registry.refs == %{}
+      assert state_end.registry.monitors == %{}
+      assert state_end.handle_meta == %{}
     end
   end
 

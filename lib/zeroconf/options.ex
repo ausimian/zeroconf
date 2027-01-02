@@ -73,19 +73,19 @@ defmodule Zeroconf.Options do
   @register_alias_keys [:interface_index, :ttl, :shared, :owner]
   @register_record_keys [:shared, :owner]
   @update_record_keys [:ttl]
-  @browse_services_keys [:domain, :interface_index, :owner]
-  @browse_service_types_keys [:domain, :interface_index, :owner]
-  @browse_domains_keys [:type, :interface_index, :owner]
-  @watch_record_keys [:class, :interface_index, :owner]
+  @browse_services_keys [:domain, :interface_index, :timeout, :owner]
+  @browse_service_types_keys [:domain, :interface_index, :timeout, :owner]
+  @browse_domains_keys [:type, :interface_index, :timeout, :owner]
+  @watch_record_keys [:class, :interface_index, :timeout, :owner]
   @watch_host_keys [:family, :interface_index, :owner]
-  @browse_services_stream_keys [:domain, :interface_index]
-  @browse_service_types_stream_keys [:domain, :interface_index]
-  @browse_domains_stream_keys [:type, :interface_index]
-  @watch_record_stream_keys [:class, :interface_index]
-  @public_browse_services_keys [:domain, :interface_index, :into]
-  @public_browse_service_types_keys [:domain, :interface_index, :into]
-  @public_browse_domains_keys [:type, :interface_index, :into]
-  @public_watch_record_keys [:class, :interface_index, :into]
+  @browse_services_stream_keys [:domain, :interface_index, :timeout]
+  @browse_service_types_stream_keys [:domain, :interface_index, :timeout]
+  @browse_domains_stream_keys [:type, :interface_index, :timeout]
+  @watch_record_stream_keys [:class, :interface_index, :timeout]
+  @public_browse_services_keys [:domain, :interface_index, :timeout, :into]
+  @public_browse_service_types_keys [:domain, :interface_index, :timeout, :into]
+  @public_browse_domains_keys [:type, :interface_index, :timeout, :into]
+  @public_watch_record_keys [:class, :interface_index, :timeout, :into]
   @resolve_service_keys [:timeout, :family]
   @resolve_host_keys [:timeout, :family, :interface_index]
   @query_record_keys [:timeout, :class, :interface_index]
@@ -248,15 +248,12 @@ defmodule Zeroconf.Options do
   @spec parse_browse_domains_opts(term(), pid()) ::
           {:ok, pid(), keyword()} | {:error, Error.t()}
   def parse_browse_domains_opts(opts, caller_pid) do
-    with {:ok, map} <- parse_known_opts(opts, @browse_domains_keys) do
-      domain_type = fetch_opt(map, :type, :browse)
-      interface_index = fetch_opt(map, :interface_index, 0)
+    with {:ok, map} <- parse_known_opts(opts, @browse_domains_keys),
+         {:ok, parsed_opts} <- parse_browse_domains_fields(map) do
       owner = fetch_opt(map, :owner, caller_pid)
 
-      with :ok <- validate_domain_browse_type(domain_type),
-           :ok <- validate_interface_index(interface_index),
-           :ok <- validate_owner(owner) do
-        {:ok, owner, [type: domain_type, interface_index: interface_index]}
+      with :ok <- validate_owner(owner) do
+        {:ok, owner, parsed_opts}
       end
     end
   end
@@ -267,15 +264,12 @@ defmodule Zeroconf.Options do
   @spec parse_watch_record_opts(term(), pid()) ::
           {:ok, pid(), keyword()} | {:error, Error.t()}
   def parse_watch_record_opts(opts, caller_pid) do
-    with {:ok, map} <- parse_known_opts(opts, @watch_record_keys) do
-      rr_class = fetch_opt(map, :class, :in)
-      interface_index = fetch_opt(map, :interface_index, 0)
+    with {:ok, map} <- parse_known_opts(opts, @watch_record_keys),
+         {:ok, parsed_opts} <- parse_watch_record_fields(map) do
       owner = fetch_opt(map, :owner, caller_pid)
 
-      with :ok <- validate_rr_class(rr_class),
-           :ok <- validate_interface_index(interface_index),
-           :ok <- validate_owner(owner) do
-        {:ok, owner, [class: rr_class, interface_index: interface_index]}
+      with :ok <- validate_owner(owner) do
+        {:ok, owner, parsed_opts}
       end
     end
   end
@@ -649,15 +643,12 @@ defmodule Zeroconf.Options do
   # ---------------------------------------------------------------------------
 
   defp parse_browse_domain_if_opts(opts, allowed_keys, caller_pid) do
-    with {:ok, map} <- parse_known_opts(opts, allowed_keys) do
-      domain = fetch_opt(map, :domain, "local")
-      interface_index = fetch_opt(map, :interface_index, 0)
+    with {:ok, map} <- parse_known_opts(opts, allowed_keys),
+         {:ok, parsed_opts} <- parse_browse_domain_if_fields(map) do
       owner = fetch_opt(map, :owner, caller_pid)
 
-      with :ok <- validate_binary(domain, :domain),
-           :ok <- validate_interface_index(interface_index),
-           :ok <- validate_owner(owner) do
-        {:ok, owner, [domain: domain, interface_index: interface_index]}
+      with :ok <- validate_owner(owner) do
+        {:ok, owner, parsed_opts}
       end
     end
   end
@@ -691,30 +682,36 @@ defmodule Zeroconf.Options do
   defp parse_browse_domain_if_fields(map) do
     domain = fetch_opt(map, :domain, "local")
     interface_index = fetch_opt(map, :interface_index, 0)
+    timeout = fetch_opt(map, :timeout, :infinity)
 
     with :ok <- validate_binary(domain, :domain),
-         :ok <- validate_interface_index(interface_index) do
-      {:ok, [domain: domain, interface_index: interface_index]}
+         :ok <- validate_interface_index(interface_index),
+         :ok <- validate_timeout(timeout) do
+      {:ok, [domain: domain, interface_index: interface_index, timeout: timeout]}
     end
   end
 
   defp parse_browse_domains_fields(map) do
     domain_type = fetch_opt(map, :type, :browse)
     interface_index = fetch_opt(map, :interface_index, 0)
+    timeout = fetch_opt(map, :timeout, :infinity)
 
     with :ok <- validate_domain_browse_type(domain_type),
-         :ok <- validate_interface_index(interface_index) do
-      {:ok, [type: domain_type, interface_index: interface_index]}
+         :ok <- validate_interface_index(interface_index),
+         :ok <- validate_timeout(timeout) do
+      {:ok, [type: domain_type, interface_index: interface_index, timeout: timeout]}
     end
   end
 
   defp parse_watch_record_fields(map) do
     rr_class = fetch_opt(map, :class, :in)
     interface_index = fetch_opt(map, :interface_index, 0)
+    timeout = fetch_opt(map, :timeout, :infinity)
 
     with :ok <- validate_rr_class(rr_class),
-         :ok <- validate_interface_index(interface_index) do
-      {:ok, [class: rr_class, interface_index: interface_index]}
+         :ok <- validate_interface_index(interface_index),
+         :ok <- validate_timeout(timeout) do
+      {:ok, [class: rr_class, interface_index: interface_index, timeout: timeout]}
     end
   end
 
