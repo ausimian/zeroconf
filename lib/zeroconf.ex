@@ -108,43 +108,43 @@ defmodule Zeroconf do
         e in Zeroconf.Error -> {:error, e}
       end
 
-      # Message mode: handle startup errors, {ref, :timeout}, {ref, {:error, err}},
-      # and server exit explicitly; cancel safely on early completion.
-      zc = MyApp.Zeroconf
-      mon = Process.monitor(zc)
+      # Message mode: resolve the server PID once so monitor, subscribe, and cancel
+      # target the same server incarnation; cancel in `after` for every outcome
+      # (including non-terminal `{^ref, {:error, err}}`).
+      case GenServer.whereis(MyApp.Zeroconf) do
+        nil ->
+          {:error, Zeroconf.Error.new(:disconnected, :noproc)}
 
-      case Zeroconf.watch_record(zc, "printer.local", :txt, into: self(), timeout: 3_000) do
-        {:ok, ref} ->
-          receive do
-            {^ref, {:record_added, record}} ->
-              Process.demonitor(mon, [:flush])
+        pid ->
+          mon = Process.monitor(pid)
 
-              try do
-                case Zeroconf.cancel(zc, ref) do
-                  :ok -> :ok
-                  {:error, :not_found} -> :ok
+          try do
+            case Zeroconf.watch_record(pid, "printer.local", :txt, into: self(), timeout: 3_000) do
+              {:ok, ref} ->
+                try do
+                  receive do
+                    {^ref, {:record_added, record}} -> {:ok, record}
+                    {^ref, :timeout} -> :empty
+                    {^ref, {:error, %Zeroconf.Error{} = err}} -> {:error, err}
+                    {:DOWN, ^mon, :process, ^pid, reason} -> {:error, Zeroconf.Error.new(:disconnected, reason)}
+                  end
+                after
+                  try do
+                    case Zeroconf.cancel(pid, ref) do
+                      :ok -> :ok
+                      {:error, :not_found} -> :ok
+                    end
+                  catch
+                    :exit, _ -> :ok
+                  end
                 end
-              catch
-                :exit, _ -> :ok
-              end
 
-              {:ok, record}
-
-            {^ref, :timeout} ->
-              Process.demonitor(mon, [:flush])
-              :empty
-
-            {^ref, {:error, %Zeroconf.Error{} = err}} ->
-              Process.demonitor(mon, [:flush])
-              {:error, err}
-
-            {:DOWN, ^mon, :process, _pid, reason} ->
-              {:error, Zeroconf.Error.new(:disconnected, reason)}
+              {:error, %Zeroconf.Error{} = err} ->
+                {:error, err}
+            end
+          after
+            Process.demonitor(mon, [:flush])
           end
-
-        {:error, %Zeroconf.Error{} = err} ->
-          Process.demonitor(mon, [:flush])
-          {:error, err}
       end
 
   In `into: pid` mode, startup server exits are caught and returned as
