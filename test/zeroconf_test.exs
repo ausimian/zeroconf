@@ -32,16 +32,28 @@ defmodule ZeroconfTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:backend, "bad"}}} =
                Zeroconf.start_link(backend: "bad")
 
-      assert {:error, %Error{reason: :invalid_option, detail: :bad}} =
+      assert {:error, %Error{reason: :invalid_option, detail: {:opts, :bad}}} =
                Zeroconf.start_link(:bad)
 
-      assert {:error, %Error{reason: :invalid_option, detail: [:bad]}} =
+      assert {:error, %Error{reason: :invalid_option, detail: {:opts, [:bad]}}} =
                Zeroconf.start_link([:bad])
 
       improper = [{:backend, MockBackend} | :bad]
 
-      assert {:error, %Error{reason: :invalid_option, detail: ^improper}} =
+      assert {:error, %Error{reason: :invalid_option, detail: {:opts, ^improper}}} =
                Zeroconf.start_link(improper)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :backnd}}} =
+               Zeroconf.start_link(backnd: MockBackend)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :backend}}} =
+               Zeroconf.start_link(backend: MockBackend, backend: MinimalBackend)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:name, 123}}} =
+               Zeroconf.start_link(name: 123, backend: MockBackend)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:backend_opts, :bad}}} =
+               Zeroconf.start_link(backend: MockBackend, backend_opts: :bad)
     end
 
     test "can be supervised via child_spec/1 with a registered name" do

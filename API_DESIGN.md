@@ -80,8 +80,8 @@ end
 @type txt_entry :: String.t() | {String.t(), binary()}
 @type txt :: [txt_entry()]
 
-@type rr_type :: :a | :aaaa | :txt | :ptr | :srv | :cname | non_neg_integer()
-@type rr_class :: :in | non_neg_integer()
+@type rr_type :: :a | :aaaa | :txt | :ptr | :srv | :cname | 1..65_535
+@type rr_class :: :in | 1..65_535
 @type family :: :any | :inet | :inet6
 ```
 
@@ -132,7 +132,7 @@ case while supporting both key/value pairs and valueless boolean flags:
   type: Zeroconf.rr_type(),
   class: Zeroconf.rr_class(),
   rdata: binary(),
-  ttl: non_neg_integer(),
+  ttl: non_neg_integer() | nil,
   interface_index: non_neg_integer()
 }
 

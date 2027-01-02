@@ -2241,6 +2241,180 @@ defmodule Zeroconf.ServerTest do
     end
   end
 
+  describe "strict option and portable range validation" do
+    test "rejects unknown and duplicate top-level options on start_link while preserving backend_opts" do
+      Process.flag(:trap_exit, true)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :notify}}} =
+               Server.start_link(backend: MockBackend, notify: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :backend}}} =
+               Server.start_link(backend: MockBackend, backend: MinimalBackend)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:name, "not_an_atom"}}} =
+               Server.start_link(backend: MockBackend, name: "not_an_atom")
+
+      refute_receive {:mock_backend, {:backend_init, _}}
+
+      # Arbitrary backend-specific keys inside :backend_opts are preserved verbatim
+      server = start_server(custom_backend_flag: :enabled)
+      assert Process.alive?(server)
+      assert :ok = GenServer.stop(server, :normal)
+    end
+
+    test "rejects unknown keys, duplicate keys, and external :deadline across all operations before calling backend" do
+      server = start_server()
+      ip = {192, 168, 1, 50}
+      inst = %Instance{name: "Web", type: "_http._tcp"}
+      rec = %Record{name: "host.local", type: :txt, rdata: <<3, "k=v">>}
+
+      assert {:ok, rec_ref} = Server.register_record(server, rec)
+      assert_receive {:mock_backend, {:register_record, ^rec, _}}
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :interfce_index}}} =
+               Server.register_service(server,
+                 name: "App",
+                 type: "_http._tcp",
+                 port: 4000,
+                 interfce_index: 4
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :deadline}}} =
+               Server.register_service(server,
+                 name: "App",
+                 type: "_http._tcp",
+                 port: 4000,
+                 deadline: 1_000
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :interfce_index}}} =
+               Server.register_alias(server, "a.local", ip, interfce_index: 4)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :ownr}}} =
+               Server.register_record(server, rec, ownr: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :tll}}} =
+               Server.update_record(server, rec_ref, <<3, "k=2">>, tll: 60)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Server.browse_services(server, "_http._tcp", subtype: "_admin")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :timeout}}} =
+               Server.browse_service_types(server, timeout: 100)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :domain}}} =
+               Server.browse_domains(server, domain: "local")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :clas}}} =
+               Server.watch_record(server, "host.local", :txt, clas: :in)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :famly}}} =
+               Server.watch_host(server, "host.local", famly: :inet)
+
+      assert {:error,
+              %Error{reason: :invalid_option, detail: {:unknown_option, :interface_index}}} =
+               Server.resolve_service_meta(server, inst, interface_index: 2)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :family}}} =
+               Server.resolve_address(server, ip, family: :inet)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :ttl}}} =
+               Server.register_alias(server, "a.local", ip, ttl: 60, ttl: 120)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :timeout}}} =
+               Server.resolve_service_meta(server, inst, timeout: 100, timeout: 200)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:opts, :bad}}} =
+               Server.register_service(server, :bad)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:opts, :bad}}} =
+               Server.browse_services(server, "_http._tcp", :bad)
+
+      refute_receive {:mock_backend, {:register_service, _}}
+      refute_receive {:mock_backend, {:register_alias, _, _, _}}
+      refute_receive {:mock_backend, {:register_record, _, _}}
+      refute_receive {:mock_backend, {:update_record, _, _, _}}
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+      refute_receive {:mock_backend, {:browse_service_types, _}}
+      refute_receive {:mock_backend, {:browse_domains, _}}
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
+      refute_receive {:mock_backend, {:watch_host, _, _}}
+      refute_receive {:mock_backend, {:resolve_service_meta, _, _}}
+      refute_receive {:mock_backend, {:resolve_address, _, _}}
+
+      assert :ok = Server.cancel(server, rec_ref)
+    end
+
+    test "enforces portable TTL, RDATA size, RR type/class, and uint32 interface_index ranges" do
+      server = start_server()
+      ip = {192, 168, 1, 50}
+      rec = %Record{name: "host.local", type: :txt, rdata: <<3, "k=v">>, ttl: 120}
+
+      assert {:ok, rec_ref} = Server.register_record(server, rec)
+      assert_receive {:mock_backend, {:register_record, ^rec, _}}
+
+      # Publication TTL must be 1..0xFFFF_FFFF
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, 0}}} =
+               Server.register_alias(server, "a.local", ip, ttl: 0)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, 0x1_0000_0000}}} =
+               Server.register_alias(server, "a.local", ip, ttl: 0x1_0000_0000)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, 0}}} =
+               Server.register_record(server, %{rec | ttl: 0})
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, nil}}} =
+               Server.register_record(server, %{rec | ttl: nil})
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, 0}}} =
+               Server.update_record(server, rec_ref, <<3, "k=2">>, ttl: 0)
+
+      # Reconfirm accepts nil and 0 observed TTLs, rejects negative and > uint32
+      nil_ttl_rec = %{rec | ttl: nil}
+      zero_ttl_rec = %{rec | ttl: 0}
+      assert :ok = Server.reconfirm_record(server, nil_ttl_rec)
+      assert_receive {:mock_backend, {:reconfirm_record, ^nil_ttl_rec}}
+      assert :ok = Server.reconfirm_record(server, zero_ttl_rec)
+      assert_receive {:mock_backend, {:reconfirm_record, ^zero_ttl_rec}}
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, -1}}} =
+               Server.reconfirm_record(server, %{rec | ttl: -1})
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, 0x1_0000_0000}}} =
+               Server.reconfirm_record(server, %{rec | ttl: 0x1_0000_0000})
+
+      # RDATA > 65_535 bytes rejected
+      oversized = :binary.copy(<<0>>, 65_536)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:rdata, :too_long}}} =
+               Server.register_record(server, %{rec | rdata: oversized})
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:rdata, :too_long}}} =
+               Server.update_record(server, rec_ref, oversized)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:rdata, :too_long}}} =
+               Server.reconfirm_record(server, %{rec | rdata: oversized})
+
+      # RR type 0 and class 0 rejected; interface_index > uint32 rejected
+      assert {:error, %Error{reason: :invalid_option, detail: {:type, 0}}} =
+               Server.watch_record(server, "host.local", 0)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:class, 0}}} =
+               Server.watch_record(server, "host.local", :txt, class: 0)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:interface_index, 0x1_0000_0000}}} =
+               Server.browse_services(server, "_http._tcp", interface_index: 0x1_0000_0000)
+
+      refute_receive {:mock_backend, {:register_alias, _, _, _}}
+      refute_receive {:mock_backend, {:register_record, _, _}}
+      refute_receive {:mock_backend, {:update_record, _, _, _}}
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+
+      assert :ok = Server.cancel(server, rec_ref)
+    end
+  end
+
   defp wait_until(pred, attempts \\ 50)
   defp wait_until(_pred, 0), do: flunk("condition not met in time")
 
