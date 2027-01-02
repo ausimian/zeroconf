@@ -250,7 +250,13 @@ defmodule Zeroconf do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Browses DNS-SD services of `type`.
+  Browses DNS-SD services of base service `type` (for example `"_http._tcp"`).
+
+  Pass the base service type as `type` and use the portable `:subtype` option
+  to filter by DNS-SD subtype (instead of platform-specific Avahi
+  `"_admin._sub._http._tcp"` or Bonjour `"_http._tcp,_admin"` syntax). Emitted
+  `%Zeroconf.Instance{}` structs always carry the base service `type` so they
+  can be passed directly to `resolve_service/3`.
 
   By default (when `:into` is omitted), returns a lazy `Enumerable.t()` stream
   of event payloads (`{:service_added, %Zeroconf.Instance{}}`,
@@ -290,6 +296,9 @@ defmodule Zeroconf do
     * `:domain` — domain to browse (default `"local"`).
     * `:interface_index` — network interface index (`0` for all interfaces),
       default `0`.
+    * `:subtype` — optional portable single DNS-SD subtype label (for example
+      `"_admin"`), `1..63` bytes with no `.`, `,`, whitespace, or ASCII control
+      bytes.
     * `:timeout` — absolute deadline in milliseconds (`0..0xFFFF_FFFF`) or
       `:infinity` (default `:infinity`).
     * `:into` — optional recipient `pid()` opting into immediate `{ref, event}`
@@ -301,7 +310,16 @@ defmodule Zeroconf do
       Zeroconf.browse_services(zc, "_http._tcp", timeout: 3_000)
       |> Enum.to_list()
 
-      {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 3_000)
+      Zeroconf.browse_services(zc, "_http._tcp", subtype: "_admin", timeout: 3_000)
+      |> Enum.to_list()
+
+      {:ok, ref} =
+        Zeroconf.browse_services(zc, "_http._tcp",
+          subtype: "_admin",
+          into: self(),
+          timeout: 3_000
+        )
+
       :ok = Zeroconf.cancel(zc, ref)
   """
   @spec browse_services(server(), String.t(), keyword()) ::
@@ -314,7 +332,7 @@ defmodule Zeroconf do
   end
 
   defp browse_services_stream(server, type, result) do
-    with :ok <- Options.validate_non_empty_binary(type, :type),
+    with :ok <- Options.validate_browse_service_type(type),
          {:ok, parsed_opts} <- result do
       Zeroconf.Stream.browse_services(server, type, parsed_opts)
     else
@@ -323,7 +341,7 @@ defmodule Zeroconf do
   end
 
   defp browse_services_into(server, type, result) do
-    with :ok <- Options.validate_non_empty_binary(type, :type),
+    with :ok <- Options.validate_browse_service_type(type),
          {:ok, pid, parsed_opts} <- result do
       subscribe_into(fn ->
         Server.browse_services(server, type, Keyword.put(parsed_opts, :owner, pid))

@@ -233,10 +233,27 @@ defmodule Zeroconf.Backend do
               {:ok, state()} | {:pending, token(), state()} | {:error, Error.t(), state()}
 
   @doc """
-  Starts browsing DNS-SD services of `type` (for example `"_http._tcp"`).
+  Starts browsing DNS-SD services of base service `type` (for example
+  `"_http._tcp"`).
 
   `opts` is normalised by `Zeroconf.Server` and includes `:domain`,
-  `:interface_index`, and `:deadline` (`t:deadline/0`).
+  `:interface_index`, `:deadline` (`t:deadline/0`), and optionally `:subtype`
+  when the caller requested subtype filtering (omitted when not provided).
+
+  ## Subtype filtering contract
+
+  When `:subtype` is present in `opts`, it is a validated single DNS-SD subtype
+  label (for example `"_admin"`). Backends must encode it using their native
+  daemon syntax:
+
+    * Avahi (`zeroconf_avahi`) — `"\#{subtype}._sub.\#{type}"`
+    * Bonjour (`zeroconf_bonjour`) — `"\#{type},\#{subtype}"`
+
+  Regardless of the native wire encoding, backends **must** emit
+  `%Zeroconf.Instance{type: base_type}` carrying the base service type (NOT the
+  subtype-qualified wire string) so callers can pass discovered instances
+  directly to `Zeroconf.resolve_service/3` and cancel the browser with
+  `Zeroconf.cancel/2`.
   """
   @callback browse_services(type :: String.t(), opts :: keyword(), state()) ::
               {:ok, handle(), state()}

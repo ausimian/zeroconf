@@ -2318,4 +2318,87 @@ defmodule Zeroconf.StreamTest do
       refute_receive {:mock_backend, {:resolve_service_meta, _, _}}
     end
   end
+
+  describe "browse_services :subtype filtering" do
+    test "forwards :subtype alongside :domain, :interface_index, and :timeout, omits it when absent, and resolves base-type instances" do
+      ip = {10, 0, 0, 55}
+      inst = %Instance{name: "AdminUI", type: "_zctest._tcp", domain: "corp.", interface_index: 3}
+
+      server =
+        start_server(
+          browse_services_events: [{:service_added, inst}],
+          watch_host_events: [{:address_added, ip, 3}, :done]
+        )
+
+      stream =
+        ZStream.browse_services(server, "_zctest._tcp",
+          subtype: "_admin",
+          domain: "corp.",
+          interface_index: 3,
+          timeout: 500
+        )
+
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+
+      assert [{:service_added, ^inst}] = Enum.take(stream, 1)
+      assert_receive {:mock_backend, {:browse_services, "_zctest._tcp", sub_opts}}
+      assert sub_opts[:subtype] == "_admin"
+      assert sub_opts[:domain] == "corp."
+      assert sub_opts[:interface_index] == 3
+      assert is_integer(sub_opts[:deadline])
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+
+      # Returned %Instance{type: base_type} resolves directly
+      assert {:ok, %Service{name: "AdminUI", type: "_zctest._tcp"} = service} =
+               ZStream.resolve_service(server, inst, timeout: 500)
+
+      assert [^ip] = Enum.to_list(service.addresses)
+      assert_receive {:mock_backend, {:backend_cancel, 2, 1}}
+
+      # Omitting :subtype omits the key from backend opts
+      assert [{:service_added, ^inst}] =
+               ZStream.browse_services(server, "_zctest._tcp", timeout: 500) |> Enum.take(1)
+
+      assert_receive {:mock_backend, {:browse_services, "_zctest._tcp", plain_opts}}
+      refute Keyword.has_key?(plain_opts, :subtype)
+      assert_receive {:mock_backend, {:backend_cancel, 3, 1}}
+    end
+
+    test "validates :subtype and embedded native subtype syntax in type eagerly without calling backend" do
+      server = start_server()
+
+      for bad_subtype <- [nil, "", 123, "_admin._sub._zctest._tcp", ",_admin", "_a._b"] do
+        err =
+          assert_raise Error, fn ->
+            ZStream.browse_services(server, "_zctest._tcp", subtype: bad_subtype)
+          end
+
+        assert err.reason == :invalid_option
+        assert err.detail == {:subtype, bad_subtype}
+      end
+
+      dup_err =
+        assert_raise Error, fn ->
+          ZStream.browse_services(server, "_zctest._tcp",
+            subtype: "_admin",
+            subtype: "_printer"
+          )
+        end
+
+      assert dup_err.reason == :invalid_option
+      assert dup_err.detail == {:duplicate_option, :subtype}
+
+      for bad_type <- ["_admin._sub._zctest._tcp", "_zctest._tcp,_admin"] do
+        err =
+          assert_raise Error, fn ->
+            ZStream.browse_services(server, bad_type)
+          end
+
+        assert err.reason == :invalid_option
+        assert err.detail == {:type, bad_type}
+      end
+
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+    end
+  end
 end

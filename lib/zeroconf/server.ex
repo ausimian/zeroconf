@@ -211,17 +211,30 @@ defmodule Zeroconf.Server do
   end
 
   @doc """
-  Starts browsing DNS-SD services of `type`.
+  Starts browsing DNS-SD services of base service `type` (for example
+  `"_http._tcp"`).
 
   Internal daemon batch markers (`:all_for_now`, `:done`) are suppressed.
   When a finite `:timeout` is given in `opts`, one monotonic deadline covers
   both setup and the active subscription lifetime, retiring the handle with
   `{ref, :timeout}` on expiry.
+
+  ## Options
+
+    * `:domain` — domain to browse (default `"local"`).
+    * `:interface_index` — network interface index (`0` for all interfaces),
+      default `0`.
+    * `:subtype` — optional portable single DNS-SD subtype label (for example
+      `"_admin"`). Forwarded to `c:Zeroconf.Backend.browse_services/3` when
+      present and omitted otherwise.
+    * `:timeout` — absolute deadline in milliseconds (`0..0xFFFF_FFFF`) or
+      `:infinity` (default `:infinity`).
+    * `:owner` — monitored owner process (default `self()`).
   """
   @spec browse_services(GenServer.server(), String.t(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, Error.t()}
   def browse_services(server, type, opts \\ [], call_timeout \\ @default_call_timeout) do
-    with :ok <- Options.validate_non_empty_binary(type, :type),
+    with :ok <- Options.validate_browse_service_type(type),
          {:ok, _owner, parsed_opts} <- Options.parse_browse_services_opts(opts, self()) do
       timeout = get_opt(parsed_opts, :timeout, :infinity)
       call_discovery(server, {:browse_services, type, opts}, timeout, call_timeout)
@@ -973,7 +986,7 @@ defmodule Zeroconf.Server do
          {deadline, use_handoff?, call_token},
          state
        ) do
-    with :ok <- Options.validate_non_empty_binary(type, :type),
+    with :ok <- Options.validate_browse_service_type(type),
          {:ok, owner, parsed_opts} <- Options.parse_browse_services_opts(opts, caller_pid) do
       timeout = get_opt(parsed_opts, :timeout, :infinity)
 
