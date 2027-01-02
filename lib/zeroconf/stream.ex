@@ -42,8 +42,8 @@ defmodule Zeroconf.Stream do
   ## Bounded resolution & query deadline semantics
 
   `resolve_host/3` and `query_record/4` deduplicate results as they arrive and
-  yield an empty stream (`[]`) without raising when a timeout expires with no
-  results:
+  yield an empty or partial stream without raising when a timeout expires, the
+  backend emits an error, or the server exits:
 
     * **Positive `:timeout` (milliseconds)** — computes a monotonic deadline
       when enumeration starts and enforces it in both the watch-owning relay
