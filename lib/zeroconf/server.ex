@@ -285,6 +285,12 @@ defmodule Zeroconf.Server do
   end
 
   @doc false
+  @spec cancel_async(GenServer.server(), reference()) :: :ok
+  def cancel_async(server, ref) when is_reference(ref) do
+    GenServer.cast(server, {:cancel_async, ref})
+  end
+
+  @doc false
   @spec abandon_call(GenServer.server(), reference()) :: :ok
   def abandon_call(server, call_token) when is_reference(call_token) do
     GenServer.cast(server, {:abandon_call, call_token})
@@ -353,10 +359,8 @@ defmodule Zeroconf.Server do
     {:error, Error.new(:invalid_option, {:timeout, other})}
   end
 
-  defp call_with_deadline(server, request, deadline) do
-    gen_timeout = gen_call_timeout_for_deadline(deadline)
-
-    case GenServer.call(server, {:with_deadline, deadline, request}, gen_timeout) do
+  defp call_with_deadline(server, request, :infinity) do
+    case GenServer.call(server, {:with_deadline, :infinity, request}, :infinity) do
       {:zeroconf_handoff, handoff_token, reply} ->
         GenServer.cast(server, {:ack_handoff, handoff_token})
         reply
@@ -365,6 +369,44 @@ defmodule Zeroconf.Server do
         other
     end
   end
+
+  defp call_with_deadline(server, request, deadline) do
+    call_token = make_ref()
+    gen_timeout = gen_call_timeout_for_deadline(deadline)
+
+    try do
+      case GenServer.call(
+             server,
+             {:with_deadline_token, deadline, call_token, request},
+             gen_timeout
+           ) do
+        {:zeroconf_handoff, handoff_token, reply} ->
+          GenServer.cast(server, {:ack_handoff, handoff_token})
+          reply
+
+        other ->
+          other
+      end
+    catch
+      :exit, {:timeout, _reason} ->
+        GenServer.cast(server, {:abandon_call, call_token})
+        {:error, Error.new(:timeout, request_op(request))}
+    end
+  end
+
+  defp request_op({:register_service, _opts}), do: :register_service
+  defp request_op({:update_service_txt, _ref, _txt}), do: :update_service_txt
+  defp request_op({:register_alias, _hostname, _ip, _opts}), do: :register_alias
+  defp request_op({:register_record, _record, _opts}), do: :register_record
+  defp request_op({:update_record, _ref, _rdata, _opts}), do: :update_record
+  defp request_op({:browse_services, _type, _opts}), do: :browse_services
+  defp request_op({:browse_service_types, _opts}), do: :browse_service_types
+  defp request_op({:browse_domains, _opts}), do: :browse_domains
+  defp request_op({:watch_record, _name, _rr_type, _opts}), do: :watch_record
+  defp request_op({:watch_host, _hostname, _opts}), do: :watch_host
+  defp request_op({:resolve_service_meta, _instance, _opts}), do: :resolve_service
+  defp request_op({:resolve_address, _ip, _opts}), do: :resolve_address
+  defp request_op({:reconfirm_record, _record}), do: :reconfirm_record
 
   defp call_with_tight_deadline(server, request, :infinity, _call_token) do
     call_with_deadline(server, request, :infinity)
@@ -389,8 +431,6 @@ defmodule Zeroconf.Server do
         other
     end
   end
-
-  defp gen_call_timeout_for_deadline(:infinity), do: :infinity
 
   defp gen_call_timeout_for_deadline({:monotonic, deadline_ms, _zero_ok?}) do
     remaining = max(deadline_ms - :erlang.monotonic_time(:millisecond), 0)
@@ -516,6 +556,10 @@ defmodule Zeroconf.Server do
              provisional_monitors: Map.delete(state.provisional_monitors, mon_ref)
          }}
     end
+  end
+
+  def handle_cast({:cancel_async, ref}, state) do
+    {:noreply, cancel_registered_ref(state, ref)}
   end
 
   def handle_cast({:abandon_call, call_token}, state) do
@@ -1264,7 +1308,11 @@ defmodule Zeroconf.Server do
         end
 
         {:ok, next_bs} = state.backend.cancel(entry.backend_ref, state.backend_state)
-        %{state | registry: next_registry, backend_state: next_bs}
+
+        drop_provisional_handoff_for_ref(
+          %{state | registry: next_registry, backend_state: next_bs},
+          ref
+        )
     end
   end
 
@@ -1355,7 +1403,8 @@ defmodule Zeroconf.Server do
         after_events =
           process_backend_events(events, %{state | backend_state: next_backend_state})
 
-        final_state = fail_all_pending(after_events, disconnect_error(reason))
+        flushed = flush_all_provisional_handoffs(after_events)
+        final_state = fail_all_pending(flushed, disconnect_error(reason))
         {:stop, reason, final_state}
     end
   end
@@ -1626,6 +1675,30 @@ defmodule Zeroconf.Server do
   defp send_buffered_events(owner, ref, [payload | rest]) do
     Kernel.send(owner, {:zeroconf, ref, payload})
     send_buffered_events(owner, ref, rest)
+  end
+
+  defp flush_all_provisional_handoffs(%__MODULE__{provisional_handoffs: handoffs} = state) do
+    if map_size(handoffs) == 0 do
+      state
+    else
+      do_flush_all_provisional_handoffs(:maps.keys(handoffs), handoffs, state.registry)
+      %{state | provisional_handoffs: %{}, provisional_monitors: %{}}
+    end
+  end
+
+  defp do_flush_all_provisional_handoffs([], _handoffs, _registry), do: :ok
+
+  defp do_flush_all_provisional_handoffs([token | rest], handoffs, registry) do
+    case Map.fetch(handoffs, token) do
+      {:ok, %{ref: ref, mon_ref: mon_ref, buffered_events: buffered_events}} ->
+        Process.demonitor(mon_ref, [:flush])
+        flush_buffered_events(registry, ref, buffered_events)
+
+      :error ->
+        :ok
+    end
+
+    do_flush_all_provisional_handoffs(rest, handoffs, registry)
   end
 
   defp drop_provisional_handoffs_for_entries(state, []), do: state

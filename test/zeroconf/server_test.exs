@@ -1264,6 +1264,63 @@ defmodule Zeroconf.ServerTest do
       assert state.pending_monitors == %{}
     end
 
+    test "stalled synchronous default register_service/2 exceeding outer call grace returns structured :timeout and cancels late handle" do
+      server = start_server(sync_delay_ms: [register_service: 6_300])
+
+      assert {:error, %Error{reason: :timeout, detail: :register_service}} =
+               Zeroconf.register_service(server,
+                 name: "SlowSync",
+                 type: "_http._tcp",
+                 port: 4000
+               )
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 2_000
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+      assert state.provisional_handoffs == %{}
+      assert state.provisional_monitors == %{}
+      assert MapSet.size(state.backend_state.active) == 0
+    end
+
+    @tag :capture_log
+    test "daemon disconnect flushes buffered and final events to live owner for provisional handles" do
+      Process.flag(:trap_exit, true)
+      server = start_server(pending_ops: [:browse_services])
+      mon = Process.monitor(server)
+      live_owner = self()
+
+      browse_task =
+        Task.async(fn ->
+          Server.browse_services(server, "_http._tcp", [owner: live_owner], :infinity)
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok, _}}
+
+      inst = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 1}
+      disconnect_err = Error.new(:disconnected, :eof)
+
+      # Queue completion, an event, and daemon disconnect together so the server
+      # processes all three while the handle is still provisional (before :ack_handoff).
+      :sys.suspend(server)
+      send(server, {:mock_pending_reply, tok, {:handle, "/browse/prov-disc"}})
+      send(server, {:mock_event, "/browse/prov-disc", {:service_added, inst}})
+
+      send(
+        server,
+        {:mock_stop, {:disconnected, :eof},
+         [{:event, "/browse/prov-disc", {:error, disconnect_err}}]}
+      )
+
+      :sys.resume(server)
+
+      assert {:ok, ref} = Task.await(browse_task, 1_000)
+      assert_receive {:zeroconf, ^ref, {:service_added, ^inst}}
+      assert_receive {:zeroconf, ^ref, {:error, ^disconnect_err}}
+      assert_receive {:DOWN, ^mon, :process, ^server, {:disconnected, :eof}}
+    end
+
     test "abandon_call cancels sync and async watch handles and suppresses buffered events" do
       ip = {192, 168, 1, 55}
 
