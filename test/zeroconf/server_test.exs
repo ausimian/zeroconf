@@ -245,7 +245,53 @@ defmodule Zeroconf.ServerTest do
                  interface_index: -1
                })
 
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, 5_000_000_000}}} =
+               Server.resolve_service_meta(
+                 server,
+                 %Instance{name: "Web", type: "_http._tcp"},
+                 timeout: 5_000_000_000
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, 5_000_000_000}}} =
+               Server.resolve_address(server, {192, 168, 1, 1}, timeout: 5_000_000_000)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, 5_000_000_000}}} =
+               Server.register_service(
+                 server,
+                 [name: "Web", type: "_http._tcp", port: 80],
+                 5_000_000_000
+               )
+
       refute_receive {:mock_backend, {:resolve_service_meta, _, _}}
+      refute_receive {:mock_backend, {:resolve_address, _, _}}
+      refute_receive {:mock_backend, {:register_service, _}}
+    end
+
+    test "rejects oversized timeout and invalid opts immediately even while server is suspended" do
+      server = start_server()
+      inst = %Instance{name: "Web", type: "_http._tcp"}
+      :sys.suspend(server)
+
+      t0 = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, 5_000_000_000}}} =
+               Server.resolve_service_meta(server, inst, timeout: 5_000_000_000)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, 5_000_000_000}}} =
+               Server.resolve_address(server, {192, 168, 1, 1}, timeout: 5_000_000_000)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:opts, _}}} =
+               Server.resolve_service_meta(server, inst, [{:timeout, 100} | :tail])
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:opts, _}}} =
+               Server.resolve_address(server, {192, 168, 1, 1}, [{:timeout, 100} | :tail])
+
+      assert System.monotonic_time(:millisecond) - t0 < 200
+
+      :sys.resume(server)
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:resolve_service_meta, _, _}}
+      refute_receive {:mock_backend, {:resolve_address, _, _}}
     end
 
     test "registers and validates aliases and raw records" do
@@ -265,15 +311,23 @@ defmodule Zeroconf.ServerTest do
                )
 
       assert_receive {:mock_backend,
-                      {:register_alias, "myalias.local", {192, 168, 1, 50},
-                       [interface_index: 4, ttl: 60, shared: true]}}
+                      {:register_alias, "myalias.local", {192, 168, 1, 50}, alias_opts}}
+
+      assert alias_opts[:interface_index] == 4
+      assert alias_opts[:ttl] == 60
+      assert alias_opts[:shared] == true
+      assert is_integer(alias_opts[:deadline])
 
       rec = %Record{name: "myalias.local", type: :txt, rdata: <<3, "a=1">>, ttl: 120}
       assert {:ok, rec_ref} = Server.register_record(server, rec, shared: false)
-      assert_receive {:mock_backend, {:register_record, ^rec, [shared: false]}}
+      assert_receive {:mock_backend, {:register_record, ^rec, record_opts}}
+      assert record_opts[:shared] == false
+      assert is_integer(record_opts[:deadline])
 
       assert :ok = Server.update_record(server, rec_ref, <<3, "a=2">>, ttl: 300)
-      assert_receive {:mock_backend, {:update_record, 2, <<3, "a=2">>, [ttl: 300]}}
+      assert_receive {:mock_backend, {:update_record, 2, <<3, "a=2">>, update_opts}}
+      assert update_opts[:ttl] == 300
+      assert is_integer(update_opts[:deadline])
 
       assert :ok = Server.cancel(server, alias_ref)
       assert :ok = Server.cancel(server, rec_ref)
@@ -1128,6 +1182,278 @@ defmodule Zeroconf.ServerTest do
       state = :sys.get_state(server)
       assert state.registry.refs == %{}
       assert state.registry.monitors == %{}
+    end
+
+    test "propagates monotonic :deadline (or :infinity) in backend opts across all option-taking callbacks" do
+      server = start_server()
+      rec = %Record{name: "myalias.local", type: :txt, rdata: <<3, "a=1">>, ttl: 120}
+      inst = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 0}
+
+      # Finite deadline propagation
+      t0 = System.monotonic_time(:millisecond)
+
+      assert {:ok, sref, _svc} =
+               Server.register_service(
+                 server,
+                 [name: "Svc", type: "_http._tcp", port: 4000],
+                 1_200
+               )
+
+      t1 = System.monotonic_time(:millisecond)
+      assert_receive {:mock_backend, {:register_service, svc_opts}}
+      assert svc_opts[:deadline] in (t0 + 1_200)..(t1 + 1_200)
+
+      assert {:ok, aref} =
+               Server.register_alias(server, "a.local", {192, 168, 1, 10}, [], 1_200)
+
+      assert_receive {:mock_backend, {:register_alias, "a.local", {192, 168, 1, 10}, alias_opts}}
+      assert is_integer(alias_opts[:deadline])
+
+      assert {:ok, rref} = Server.register_record(server, rec, [], 1_200)
+      assert_receive {:mock_backend, {:register_record, ^rec, rec_opts}}
+      assert is_integer(rec_opts[:deadline])
+
+      assert :ok = Server.update_record(server, rref, <<3, "a=2">>, [ttl: 60], 1_200)
+      assert_receive {:mock_backend, {:update_record, _, <<3, "a=2">>, upd_opts}}
+      assert is_integer(upd_opts[:deadline])
+
+      assert {:ok, b1} = Server.browse_services(server, "_http._tcp", [], 1_200)
+      assert_receive {:mock_backend, {:browse_services, "_http._tcp", bs_opts}}
+      assert is_integer(bs_opts[:deadline])
+
+      assert {:ok, b2} = Server.browse_service_types(server, [], 1_200)
+      assert_receive {:mock_backend, {:browse_service_types, bst_opts}}
+      assert is_integer(bst_opts[:deadline])
+
+      assert {:ok, b3} = Server.browse_domains(server, [], 1_200)
+      assert_receive {:mock_backend, {:browse_domains, bd_opts}}
+      assert is_integer(bd_opts[:deadline])
+
+      assert {:ok, w1} = Server.watch_record(server, "a.local", :txt, [], 1_200)
+      assert_receive {:mock_backend, {:watch_record, "a.local", :txt, wr_opts}}
+      assert is_integer(wr_opts[:deadline])
+
+      assert {:ok, w2} = Server.watch_host(server, "a.local", [], 1_200)
+      assert_receive {:mock_backend, {:watch_host, "a.local", wh_opts}}
+      assert is_integer(wh_opts[:deadline])
+
+      assert {:ok, _service} = Server.resolve_service_meta(server, inst, timeout: 1_200)
+      assert_receive {:mock_backend, {:resolve_service_meta, ^inst, rsm_opts}}
+      assert is_integer(rsm_opts[:deadline])
+
+      assert {:ok, _host} = Server.resolve_address(server, {192, 168, 1, 10}, timeout: 1_200)
+      assert_receive {:mock_backend, {:resolve_address, {192, 168, 1, 10}, ra_opts}}
+      assert is_integer(ra_opts[:deadline])
+
+      # Infinite deadline propagation
+      assert {:ok, b_inf} = Server.browse_services(server, "_http._tcp", [], :infinity)
+      assert_receive {:mock_backend, {:browse_services, "_http._tcp", bs_inf_opts}}
+      assert bs_inf_opts[:deadline] == :infinity
+
+      assert {:ok, _host} = Server.resolve_address(server, {192, 168, 1, 10}, timeout: :infinity)
+      assert_receive {:mock_backend, {:resolve_address, {192, 168, 1, 10}, ra_inf_opts}}
+      assert ra_inf_opts[:deadline] == :infinity
+
+      for ref <- [sref, aref, rref, b1, b2, b3, w1, w2, b_inf] do
+        assert :ok = Server.cancel(server, ref)
+      end
+    end
+
+    test "stalled default register_service/2, register_alias/3, and register_record/2 return structured :timeout instead of exiting" do
+      server = start_server(pending_ops: [:register_service, :register_alias, :register_record])
+      rec = %Record{name: "stalled.local", type: :txt, rdata: <<3, "k=v">>}
+
+      t_svc =
+        Task.async(fn ->
+          Zeroconf.register_service(server, name: "Stalled", type: "_http._tcp", port: 4000)
+        end)
+
+      t_alias =
+        Task.async(fn ->
+          Zeroconf.register_alias(server, "stalled.local", {192, 168, 1, 50})
+        end)
+
+      t_rec =
+        Task.async(fn ->
+          Zeroconf.register_record(server, rec)
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :register_service, svc_tok, svc_opts}}
+      assert is_integer(svc_opts[:deadline])
+
+      assert_receive {:mock_backend,
+                      {:pending_started, :register_alias, alias_tok, {_, _, alias_opts}}}
+
+      assert is_integer(alias_opts[:deadline])
+
+      assert_receive {:mock_backend, {:pending_started, :register_record, rec_tok, {_, rec_opts}}}
+
+      assert is_integer(rec_opts[:deadline])
+
+      assert {:error, %Error{reason: :timeout, detail: :register_service}} =
+               Task.await(t_svc, 7_000)
+
+      assert {:error, %Error{reason: :timeout, detail: :register_alias}} =
+               Task.await(t_alias, 7_000)
+
+      assert {:error, %Error{reason: :timeout, detail: :register_record}} =
+               Task.await(t_rec, 7_000)
+
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^svc_tok, 1}}
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^alias_tok, 1}}
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^rec_tok, 1}}
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+      assert state.pending == %{}
+      assert state.pending_monitors == %{}
+    end
+
+    test "stalled synchronous default register_service/2 exceeding outer call grace returns structured :timeout and cancels late handle" do
+      server = start_server(sync_delay_ms: [register_service: 6_300])
+
+      assert {:error, %Error{reason: :timeout, detail: :register_service}} =
+               Zeroconf.register_service(server,
+                 name: "SlowSync",
+                 type: "_http._tcp",
+                 port: 4000
+               )
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 2_000
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+      assert state.provisional_handoffs == %{}
+      assert state.provisional_monitors == %{}
+      assert MapSet.size(state.backend_state.active) == 0
+    end
+
+    @tag :capture_log
+    test "daemon disconnect flushes buffered and final events to live owner for provisional handles" do
+      Process.flag(:trap_exit, true)
+      server = start_server(pending_ops: [:browse_services])
+      mon = Process.monitor(server)
+      live_owner = self()
+
+      browse_task =
+        Task.async(fn ->
+          Server.browse_services(server, "_http._tcp", [owner: live_owner], :infinity)
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok, _}}
+
+      inst = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 1}
+      disconnect_err = Error.new(:disconnected, :eof)
+
+      # Queue completion, an event, and daemon disconnect together so the server
+      # processes all three while the handle is still provisional (before :ack_handoff).
+      :sys.suspend(server)
+      send(server, {:mock_pending_reply, tok, {:handle, "/browse/prov-disc"}})
+      send(server, {:mock_event, "/browse/prov-disc", {:service_added, inst}})
+
+      send(
+        server,
+        {:mock_stop, {:disconnected, :eof},
+         [{:event, "/browse/prov-disc", {:error, disconnect_err}}]}
+      )
+
+      :sys.resume(server)
+
+      assert {:ok, ref} = Task.await(browse_task, 1_000)
+      assert_receive {:zeroconf, ^ref, {:service_added, ^inst}}
+      assert_receive {:zeroconf, ^ref, {:error, ^disconnect_err}}
+      assert_receive {:DOWN, ^mon, :process, ^server, {:disconnected, :eof}}
+    end
+
+    test "abandon_call cancels sync and async watch handles and suppresses buffered events" do
+      ip = {192, 168, 1, 55}
+
+      # 1. Sync watch completes just before deadline, emits event before ack, then caller abandons.
+      sync_server = start_server(watch_host_events: [{:address_added, ip, 0}])
+      sync_token = make_ref()
+      deadline = {:monotonic, System.monotonic_time(:millisecond) + 5_000, false}
+
+      assert {:zeroconf_handoff, ^sync_token, {:ok, _ref}} =
+               GenServer.call(
+                 sync_server,
+                 {:with_deadline_token, deadline, sync_token,
+                  {:watch_host, "race-sync.local", [owner: self()]}},
+                 :infinity
+               )
+
+      assert_receive {:mock_backend, {:handle_allocated, :watch_host, sync_id, _, _}}
+
+      # Sync with server so MockBackend's scheduled {:address_added, ...} is processed while provisional.
+      _ = :sys.get_state(sync_server)
+      refute_receive {:zeroconf, _, _}
+
+      # Caller timed out before acking -> abandon_call cancels handle and discards buffered events.
+      assert :ok = Server.abandon_call(sync_server, sync_token)
+      assert_receive {:mock_backend, {:backend_cancel, ^sync_id, 1}}
+
+      # Even a subsequent backend event for sync_id is dropped.
+      send(sync_server, {:mock_event, sync_id, {:address_added, {192, 168, 1, 56}, 0}})
+      sync_state = :sys.get_state(sync_server)
+      assert sync_state.registry.refs == %{}
+      assert sync_state.registry.monitors == %{}
+      assert sync_state.provisional_handoffs == %{}
+      assert sync_state.provisional_monitors == %{}
+      assert MapSet.size(sync_state.backend_state.active) == 0
+      refute_receive {:zeroconf, _, _}
+
+      # 2. Async pending watch: abandon_call arrives BEFORE pending_reply -> cancel_pending + cancel late handle.
+      async_server = start_server(pending_ops: [:watch_host])
+      tok_before = make_ref()
+      tag1 = make_ref()
+
+      send(
+        async_server,
+        {:"$gen_call", {self(), tag1},
+         {:with_deadline_token, deadline, tok_before,
+          {:watch_host, "race-async-1.local", [owner: self()]}}}
+      )
+
+      assert_receive {:mock_backend, {:pending_started, :watch_host, backend_tok1, _}}
+      assert :ok = Server.abandon_call(async_server, tok_before)
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^backend_tok1, 1}}
+
+      send(async_server, {:mock_pending_reply, backend_tok1, {:handle, "/watch/late-1"}})
+      assert_receive {:mock_backend, {:backend_cancel, "/watch/late-1", 1}}
+
+      # 3. Async pending watch: pending_reply + event arrive BEFORE abandon_call ->
+      # provisional cancel + zero stray events.
+      tok_after = make_ref()
+      tag2 = make_ref()
+
+      send(
+        async_server,
+        {:"$gen_call", {self(), tag2},
+         {:with_deadline_token, deadline, tok_after,
+          {:watch_host, "race-async-2.local", [owner: self()]}}}
+      )
+
+      assert_receive {:mock_backend, {:pending_started, :watch_host, backend_tok2, _}}
+      send(async_server, {:mock_pending_reply, backend_tok2, {:handle, "/watch/late-2"}})
+      send(async_server, {:mock_event, "/watch/late-2", {:address_added, ip, 0}})
+      assert_receive {^tag2, {:zeroconf_handoff, ^tok_after, {:ok, _ref}}}
+
+      _ = :sys.get_state(async_server)
+      refute_receive {:zeroconf, _, _}
+
+      assert :ok = Server.abandon_call(async_server, tok_after)
+      assert_receive {:mock_backend, {:backend_cancel, "/watch/late-2", 1}}
+
+      async_state = :sys.get_state(async_server)
+      assert async_state.registry.refs == %{}
+      assert async_state.registry.monitors == %{}
+      assert async_state.pending == %{}
+      assert async_state.pending_monitors == %{}
+      assert async_state.abandoned_pending == %{}
+      assert async_state.provisional_handoffs == %{}
+      assert async_state.provisional_monitors == %{}
+      refute_receive {:zeroconf, _, _}
     end
 
     test "handles timeout and caller death cleanly when backend omits optional cancel_pending/2" do

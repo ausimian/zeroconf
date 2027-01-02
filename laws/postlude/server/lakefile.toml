@@ -11,6 +11,7 @@ srcDir = "../../../tmp/Zeroconf.ServerLawsTest/laws-Server"
 leanOptions = { linter.unusedVariables = false }
 roots = [
   "Erlang.erlang._cutoffs",
+  "Erlang.lists",
   "Erlang.program",
 ]
 

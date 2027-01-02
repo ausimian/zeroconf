@@ -17,6 +17,7 @@ defmodule Zeroconf.Stream do
 
   @default_timeout 5_000
   @max_u16 65_535
+  @max_timeout 0xFFFF_FFFF
 
   @doc """
   Resolves SRV + TXT metadata for `instance` and attaches a lazy `addresses`
@@ -83,16 +84,17 @@ defmodule Zeroconf.Stream do
 
     Stream.resource(
       fn ->
-        start_watch(server, timeout, fn target, server_deadline ->
+        start_watch(server, timeout, fn target, owner, server_deadline, call_token ->
           Server.watch_host_until(
             target,
             hostname,
             [
               family: family,
               interface_index: interface_index,
-              owner: self()
+              owner: owner
             ],
-            server_deadline
+            server_deadline,
+            call_token
           )
         end)
       end,
@@ -129,7 +131,7 @@ defmodule Zeroconf.Stream do
 
     Stream.resource(
       fn ->
-        start_watch(server, timeout, fn target, server_deadline ->
+        start_watch(server, timeout, fn target, owner, server_deadline, call_token ->
           Server.watch_record_until(
             target,
             name,
@@ -137,9 +139,10 @@ defmodule Zeroconf.Stream do
             [
               class: rr_class,
               interface_index: interface_index,
-              owner: self()
+              owner: owner
             ],
-            server_deadline
+            server_deadline,
+            call_token
           )
         end)
       end,
@@ -154,24 +157,48 @@ defmodule Zeroconf.Stream do
 
   # Resolve `server` once to a concrete PID (`target`) so monitor creation,
   # watch registration, and final cancellation all target the exact same server
-  # incarnation across supervisor restarts.
+  # incarnation across supervisor restarts. A per-enumeration relay owns the
+  # watch and monitors both the enumerator and `target`, preserving FIFO
+  # delivery of final events before server disconnect while allowing cleanup to
+  # stop forwarding synchronously even if `target` is busy or suspended.
   defp start_watch(server, timeout, start_fun) do
     case GenServer.whereis(server) do
       target when is_pid(target) ->
         deadline = deadline_for(timeout)
         server_deadline = server_deadline_for(deadline, timeout)
-        mon = Process.monitor(target)
+        stream_tag = make_ref()
+        {relay_pid, relay_mon} = spawn_relay(self(), target, stream_tag)
 
-        case start_watch_safe(target, server_deadline, start_fun) do
+        result =
+          try do
+            start_watch_safe(target, relay_pid, server_deadline, start_fun)
+          rescue
+            err ->
+              stop_relay(relay_pid, relay_mon)
+              flush_stream(stream_tag)
+              reraise err, __STACKTRACE__
+          end
+
+        case result do
           {:ok, ref} ->
-            {:active, target, ref, mon, deadline, MapSet.new()}
+            %{
+              target: target,
+              ref: ref,
+              relay_pid: relay_pid,
+              relay_mon: relay_mon,
+              stream_tag: stream_tag,
+              deadline: deadline,
+              seen: MapSet.new()
+            }
 
           {:invalid_option, %Error{} = err} ->
-            Process.demonitor(mon, [:flush])
+            stop_relay(relay_pid, relay_mon)
+            flush_stream(stream_tag)
             raise err
 
           :error ->
-            Process.demonitor(mon, [:flush])
+            stop_relay(relay_pid, relay_mon)
+            flush_stream(stream_tag)
             :halted
         end
 
@@ -180,43 +207,64 @@ defmodule Zeroconf.Stream do
     end
   end
 
-  defp start_watch_safe(target, watch_timeout, start_fun) do
-    case start_fun.(target, watch_timeout) do
-      {:ok, ref} -> {:ok, ref}
-      {:error, %Error{reason: :invalid_option} = err} -> {:invalid_option, err}
-      {:error, _reason} -> :error
+  defp start_watch_safe(target, owner, server_deadline, start_fun) do
+    call_token = if server_deadline == :infinity, do: nil, else: make_ref()
+
+    try do
+      case start_fun.(target, owner, server_deadline, call_token) do
+        {:ok, ref} -> {:ok, ref}
+        {:error, %Error{reason: :invalid_option} = err} -> {:invalid_option, err}
+        {:error, _reason} -> :error
+      end
+    catch
+      :exit, {:timeout, _} ->
+        if call_token != nil do
+          Server.abandon_call(target, call_token)
+        end
+
+        :error
+
+      :exit, _reason ->
+        :error
     end
-  catch
-    :exit, _reason -> :error
   end
 
   defp next_address(:halted, _family), do: {:halt, :halted}
 
-  defp next_address({:active, target, ref, mon, deadline, seen} = state, family) do
+  defp next_address(
+         %{
+           ref: ref,
+           relay_mon: relay_mon,
+           stream_tag: stream_tag,
+           deadline: deadline,
+           seen: seen
+         } = state,
+         family
+       ) do
     remaining = remaining_ms(deadline)
 
     receive do
-      {:zeroconf, ^ref, {:address_added, ip, _if_idx}} ->
+      {^stream_tag, ^ref, {:address_added, ip, _if_idx}} ->
         if matches_family?(ip, family) and not MapSet.member?(seen, ip) do
-          {[ip], {:active, target, ref, mon, deadline, MapSet.put(seen, ip)}}
+          {[ip], %{state | seen: MapSet.put(seen, ip)}}
         else
           {[], state}
         end
 
-      {:zeroconf, ^ref, {:address_removed, _ip, _if_idx}} ->
+      {^stream_tag, ^ref, {:address_removed, _ip, _if_idx}} ->
         {[], state}
 
-      {:zeroconf, ^ref, :all_for_now} ->
+      {^stream_tag, ^ref, :all_for_now} ->
         {[], state}
 
-      {:zeroconf, ^ref, :done} ->
+      {^stream_tag, ^ref, :done} ->
         {:halt, state}
 
-      {:zeroconf, ^ref, {:error, _err}} ->
+      {^stream_tag, ^ref, {:error, _err}} ->
         {:halt, state}
 
-      {:DOWN, ^mon, :process, _pid, _reason} ->
-        {:halt, {:down, ref, mon}}
+      {:DOWN, ^relay_mon, :process, _pid, _reason} ->
+        {:halt, %{state | target: nil, relay_pid: nil, relay_mon: nil}}
     after
       remaining ->
         {:halt, state}
@@ -225,33 +273,41 @@ defmodule Zeroconf.Stream do
 
   defp next_record(:halted), do: {:halt, :halted}
 
-  defp next_record({:active, target, ref, mon, deadline, seen} = state) do
+  defp next_record(
+         %{
+           ref: ref,
+           relay_mon: relay_mon,
+           stream_tag: stream_tag,
+           deadline: deadline,
+           seen: seen
+         } = state
+       ) do
     remaining = remaining_ms(deadline)
 
     receive do
-      {:zeroconf, ^ref, {:record_added, %Record{} = record}} ->
+      {^stream_tag, ^ref, {:record_added, %Record{} = record}} ->
         key = record_dedup_key(record)
 
         if MapSet.member?(seen, key) do
           {[], state}
         else
-          {[record], {:active, target, ref, mon, deadline, MapSet.put(seen, key)}}
+          {[record], %{state | seen: MapSet.put(seen, key)}}
         end
 
-      {:zeroconf, ^ref, {:record_removed, _record}} ->
+      {^stream_tag, ^ref, {:record_removed, _record}} ->
         {[], state}
 
-      {:zeroconf, ^ref, :all_for_now} ->
+      {^stream_tag, ^ref, :all_for_now} ->
         {[], state}
 
-      {:zeroconf, ^ref, :done} ->
+      {^stream_tag, ^ref, :done} ->
         {:halt, state}
 
-      {:zeroconf, ^ref, {:error, _err}} ->
+      {^stream_tag, ^ref, {:error, _err}} ->
         {:halt, state}
 
-      {:DOWN, ^mon, :process, _pid, _reason} ->
-        {:halt, {:down, ref, mon}}
+      {:DOWN, ^relay_mon, :process, _pid, _reason} ->
+        {:halt, %{state | target: nil, relay_pid: nil, relay_mon: nil}}
     after
       remaining ->
         {:halt, state}
@@ -260,27 +316,59 @@ defmodule Zeroconf.Stream do
 
   defp cleanup_watch(:halted), do: :ok
 
-  defp cleanup_watch({:down, ref, mon}) do
-    Process.demonitor(mon, [:flush])
-    flush_ref(ref)
+  defp cleanup_watch(%{
+         target: target,
+         ref: ref,
+         relay_pid: relay_pid,
+         relay_mon: relay_mon,
+         stream_tag: stream_tag
+       }) do
+    stop_relay(relay_pid, relay_mon)
+
+    if target != nil do
+      Server.cancel_async(target, ref)
+    end
+
+    flush_stream(stream_tag)
   end
 
-  defp cleanup_watch({:active, target, ref, mon, _deadline, _seen}) do
-    Process.demonitor(mon, [:flush])
-    cancel_safe(target, ref)
-    flush_ref(ref)
+  defp spawn_relay(enumerator, target, stream_tag) do
+    spawn_monitor(fn ->
+      enum_mon = Process.monitor(enumerator)
+      target_mon = Process.monitor(target)
+      relay_loop(enumerator, enum_mon, target_mon, stream_tag)
+    end)
   end
 
-  defp cancel_safe(target, ref) do
-    Server.cancel(target, ref)
-    :ok
-  catch
-    :exit, _reason -> :ok
-  end
-
-  defp flush_ref(ref) do
+  defp relay_loop(enumerator, enum_mon, target_mon, stream_tag) do
     receive do
-      {:zeroconf, ^ref, _event} -> flush_ref(ref)
+      {:zeroconf, ref, event} ->
+        send(enumerator, {stream_tag, ref, event})
+        relay_loop(enumerator, enum_mon, target_mon, stream_tag)
+
+      {:DOWN, ^enum_mon, :process, ^enumerator, _reason} ->
+        :ok
+
+      {:DOWN, ^target_mon, :process, _target, _reason} ->
+        :ok
+    end
+  end
+
+  defp stop_relay(nil, nil), do: :ok
+
+  defp stop_relay(relay_pid, relay_mon) do
+    Process.demonitor(relay_mon, [:flush])
+    shutdown_mon = Process.monitor(relay_pid)
+    Process.exit(relay_pid, :kill)
+
+    receive do
+      {:DOWN, ^shutdown_mon, :process, ^relay_pid, _reason} -> :ok
+    end
+  end
+
+  defp flush_stream(stream_tag) do
+    receive do
+      {^stream_tag, _ref, _event} -> flush_stream(stream_tag)
     after
       0 -> :ok
     end
@@ -330,7 +418,7 @@ defmodule Zeroconf.Stream do
   defp validate_non_empty_binary!(val, key), do: raise(Error.new(:invalid_option, {key, val}))
 
   defp validate_timeout!(:infinity), do: :ok
-  defp validate_timeout!(ms) when is_integer(ms) and ms >= 0, do: :ok
+  defp validate_timeout!(ms) when is_integer(ms) and ms >= 0 and ms <= @max_timeout, do: :ok
   defp validate_timeout!(other), do: raise(Error.new(:invalid_option, {:timeout, other}))
 
   defp validate_family!(f) when f in [:any, :inet, :inet6], do: :ok
