@@ -1835,6 +1835,11 @@ defmodule Zeroconf.ServerTest do
       assert_receive {:mock_backend, {:handle_allocated, :watch_host, crash_id, _, _}}
       assert_receive {:DOWN, ^caller_mon, :process, ^unacked_caller, :normal}
 
+      wait_until(fn ->
+        state = :sys.get_state(crash_server)
+        state.provisional_handoffs == %{} and state.provisional_monitors == %{}
+      end)
+
       post_crash = :sys.get_state(crash_server)
       assert post_crash.registry.refs == %{}
       assert post_crash.registry.monitors == %{}
@@ -1883,6 +1888,215 @@ defmodule Zeroconf.ServerTest do
       assert_receive {:zeroconf, ^active_ref, {:error, ^disconnect_err}}
       assert_receive {:zeroconf, ^prov_ref, {:error, ^disconnect_err}}
       assert_receive {:DOWN, ^mon, :process, ^server, {:disconnected, :eof}}
+    end
+
+    test "batched pending completion + terminal failure skips backend.cancel/2 for timed-out caller, dead caller, and dead explicit owner" do
+      server = start_server(pending_ops: [:browse_services, :register_service])
+      err = Error.new(:daemon_error, :retired_in_batch)
+      svc = %Service{name: "BatchSvc", type: "_http._tcp", domain: "local", port: 4000}
+
+      # 1. Timed-out callers (abandoned pending) with {:handle, _} and {:service_registered, _, _}.
+      assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+               Server.browse_services(server, "_http._tcp", [], 20)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok_timeout_h, _}}
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^tok_timeout_h, 1}}
+
+      assert {:error, %Error{reason: :timeout, detail: :register_service}} =
+               Server.register_service(
+                 server,
+                 [name: "BatchSvc", type: "_http._tcp", port: 4000],
+                 20
+               )
+
+      assert_receive {:mock_backend, {:pending_started, :register_service, tok_timeout_s, _}}
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^tok_timeout_s, 1}}
+
+      # Also include a third timed-out pending whose handle is NOT terminally retired in the batch
+      # to confirm live orphaned handles are still cancelled.
+      assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+               Server.browse_services(server, "_live-orphan._tcp", [], 20)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok_timeout_live, _}}
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^tok_timeout_live, 1}}
+
+      send(
+        server,
+        {:mock_events,
+         [
+           {:pending_reply, tok_timeout_h, {:handle, "/batch/timeout-h"}},
+           {:terminal_event, "/batch/timeout-h", {:error, err}},
+           {:pending_reply, tok_timeout_s, {:service_registered, "/batch/timeout-s", svc}},
+           {:terminal_event, "/batch/timeout-s", {:error, err}},
+           {:pending_reply, tok_timeout_live, {:handle, "/batch/timeout-live"}}
+         ]}
+      )
+
+      assert_receive {:mock_backend, {:backend_cancel, "/batch/timeout-live", 1}}
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel, "/batch/timeout-h", _}}
+      refute_receive {:mock_backend, {:backend_cancel, "/batch/timeout-s", _}}
+
+      # 2. In-flight expired monotonic deadline (before timer fires) for {:handle, _} and {:service_registered, _, _}.
+      t_exp_h = Task.async(fn -> Server.browse_services(server, "_http._tcp", [], 25) end)
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok_exp_h, _}}
+
+      t_exp_s =
+        Task.async(fn ->
+          Server.register_service(server, [name: "BatchSvc", type: "_http._tcp", port: 4000], 25)
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :register_service, tok_exp_s, _}}
+
+      :sys.suspend(server)
+
+      send(
+        server,
+        {:mock_events,
+         [
+           {:pending_reply, tok_exp_h, {:handle, "/batch/exp-h"}},
+           {:terminal_event, "/batch/exp-h", {:error, err}},
+           {:pending_reply, tok_exp_s, {:service_registered, "/batch/exp-s", svc}},
+           {:terminal_event, "/batch/exp-s", {:error, err}}
+         ]}
+      )
+
+      Process.sleep(45)
+      :sys.resume(server)
+
+      assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+               Task.await(t_exp_h, 1_000)
+
+      assert {:error, %Error{reason: :timeout, detail: :register_service}} =
+               Task.await(t_exp_s, 1_000)
+
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel, "/batch/exp-h", _}}
+      refute_receive {:mock_backend, {:backend_cancel, "/batch/exp-s", _}}
+
+      # 3. Dead callers (both abandoned after :DOWN and suspended race before :DOWN)
+      # for {:handle, _} and {:service_registered, _, _}.
+      dead_caller_h = spawn(fn -> Server.browse_services(server, "_http._tcp", [], :infinity) end)
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok_dead_h, _}}
+      Process.exit(dead_caller_h, :kill)
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^tok_dead_h, 1}}
+
+      dead_caller_s =
+        spawn(fn ->
+          Server.register_service(
+            server,
+            [name: "BatchSvc", type: "_http._tcp", port: 4000],
+            :infinity
+          )
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :register_service, tok_dead_s, _}}
+      Process.exit(dead_caller_s, :kill)
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^tok_dead_s, 1}}
+
+      send(
+        server,
+        {:mock_events,
+         [
+           {:pending_reply, tok_dead_h, {:handle, "/batch/dead-h"}},
+           {:terminal_event, "/batch/dead-h", {:error, err}},
+           {:pending_reply, tok_dead_s, {:service_registered, "/batch/dead-s", svc}},
+           {:terminal_event, "/batch/dead-s", {:error, err}}
+         ]}
+      )
+
+      race_caller_h = spawn(fn -> Server.browse_services(server, "_http._tcp", [], :infinity) end)
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok_race_h, _}}
+
+      race_caller_s =
+        spawn(fn ->
+          Server.register_service(
+            server,
+            [name: "BatchSvc", type: "_http._tcp", port: 4000],
+            :infinity
+          )
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :register_service, tok_race_s, _}}
+
+      :sys.suspend(server)
+
+      send(
+        server,
+        {:mock_events,
+         [
+           {:pending_reply, tok_race_h, {:handle, "/batch/race-h"}},
+           {:terminal_event, "/batch/race-h", {:error, err}},
+           {:pending_reply, tok_race_s, {:service_registered, "/batch/race-s", svc}},
+           {:terminal_event, "/batch/race-s", {:error, err}}
+         ]}
+      )
+
+      Process.exit(race_caller_h, :kill)
+      Process.exit(race_caller_s, :kill)
+
+      wait_until(fn ->
+        not Process.alive?(race_caller_h) and not Process.alive?(race_caller_s)
+      end)
+
+      :sys.resume(server)
+
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel, "/batch/dead-h", _}}
+      refute_receive {:mock_backend, {:backend_cancel, "/batch/dead-s", _}}
+      refute_receive {:mock_backend, {:backend_cancel, "/batch/race-h", _}}
+      refute_receive {:mock_backend, {:backend_cancel, "/batch/race-s", _}}
+
+      # 4. Dead explicit owner for {:handle, _} and {:service_registered, _, _}.
+      dead_owner = spawn(fn -> Process.sleep(:infinity) end)
+
+      t_owner_h =
+        Task.async(fn ->
+          Server.browse_services(server, "_http._tcp", [owner: dead_owner], :infinity)
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok_owner_h, _}}
+
+      t_owner_s =
+        Task.async(fn ->
+          Server.register_service(
+            server,
+            [name: "BatchSvc", type: "_http._tcp", port: 4000, owner: dead_owner],
+            :infinity
+          )
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :register_service, tok_owner_s, _}}
+
+      Process.exit(dead_owner, :kill)
+      wait_until(fn -> not Process.alive?(dead_owner) end)
+
+      send(
+        server,
+        {:mock_events,
+         [
+           {:pending_reply, tok_owner_h, {:handle, "/batch/owner-h"}},
+           {:terminal_event, "/batch/owner-h", {:error, err}},
+           {:pending_reply, tok_owner_s, {:service_registered, "/batch/owner-s", svc}},
+           {:terminal_event, "/batch/owner-s", {:error, err}}
+         ]}
+      )
+
+      assert {:error, %Error{reason: :invalid_state, detail: :owner_down}} =
+               Task.await(t_owner_h, 1_000)
+
+      assert {:error, %Error{reason: :invalid_state, detail: :owner_down}} =
+               Task.await(t_owner_s, 1_000)
+
+      final_state = :sys.get_state(server)
+      assert final_state.registry.refs == %{}
+      assert final_state.registry.monitors == %{}
+      assert final_state.pending == %{}
+      assert final_state.abandoned_pending == %{}
+      assert final_state.provisional_handoffs == %{}
+      assert final_state.provisional_monitors == %{}
+      assert final_state.backend_state.cancelled == ["/batch/timeout-live"]
+      refute_receive {:mock_backend, {:backend_cancel, _, _}}
     end
   end
 

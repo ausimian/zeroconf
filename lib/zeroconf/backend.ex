@@ -26,7 +26,14 @@ defmodule Zeroconf.Backend do
   @typedoc "Opaque backend-managed state threaded through callbacks by `Zeroconf.Server`."
   @type state :: term()
 
-  @typedoc "Opaque backend-specific resource handle mapped 1-to-1 with a public `reference()`."
+  @typedoc """
+  Opaque backend-specific resource handle mapped 1-to-1 with a public
+  `reference()`.
+
+  Backends must ensure retired handle identities are not reused while stale
+  events could still arrive for them (for example by issuing fresh handle
+  identities or using generation-aware routing).
+  """
   @type handle :: term()
 
   @typedoc """
