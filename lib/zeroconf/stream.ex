@@ -17,6 +17,7 @@ defmodule Zeroconf.Stream do
 
   @default_timeout 5_000
   @max_u16 65_535
+  @max_timeout 0xFFFF_FFFF
 
   @doc """
   Resolves SRV + TXT metadata for `instance` and attaches a lazy `addresses`
@@ -168,7 +169,17 @@ defmodule Zeroconf.Stream do
         stream_tag = make_ref()
         {relay_pid, relay_mon} = spawn_relay(self(), target, stream_tag)
 
-        case start_watch_safe(target, relay_pid, server_deadline, start_fun) do
+        result =
+          try do
+            start_watch_safe(target, relay_pid, server_deadline, start_fun)
+          rescue
+            err ->
+              stop_relay(relay_pid, relay_mon)
+              flush_stream(stream_tag)
+              reraise err, __STACKTRACE__
+          end
+
+        case result do
           {:ok, ref} ->
             %{
               target: target,
@@ -407,7 +418,7 @@ defmodule Zeroconf.Stream do
   defp validate_non_empty_binary!(val, key), do: raise(Error.new(:invalid_option, {key, val}))
 
   defp validate_timeout!(:infinity), do: :ok
-  defp validate_timeout!(ms) when is_integer(ms) and ms >= 0, do: :ok
+  defp validate_timeout!(ms) when is_integer(ms) and ms >= 0 and ms <= @max_timeout, do: :ok
   defp validate_timeout!(other), do: raise(Error.new(:invalid_option, {:timeout, other}))
 
   defp validate_family!(f) when f in [:any, :inet, :inet6], do: :ok

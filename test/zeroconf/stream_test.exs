@@ -151,6 +151,10 @@ defmodule Zeroconf.StreamTest do
       end
 
       assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.resolve_host(server, "host.local", timeout: 5_000_000_000)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
         ZStream.resolve_host(server, "host.local", timeout: "5000")
       end
 
@@ -314,6 +318,10 @@ defmodule Zeroconf.StreamTest do
 
       assert_raise Error, ~r/invalid option/, fn ->
         ZStream.query_record(server, "host.local", :txt, timeout: -5)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.query_record(server, "host.local", :txt, timeout: 5_000_000_000)
       end
 
       assert_raise Error, ~r/invalid option/, fn ->

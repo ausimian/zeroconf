@@ -36,6 +36,7 @@ defmodule Zeroconf.Server do
   @call_timeout_grace 1_000
   @default_ttl 120
   @max_u16 65_535
+  @max_timeout 0xFFFF_FFFF
   @max_abandoned_pending 4_096
 
   @type deadline ::
@@ -350,7 +351,8 @@ defmodule Zeroconf.Server do
     call_with_deadline(server, request, deadline)
   end
 
-  defp call_with_pending_timeout(server, request, ms) when is_integer(ms) and ms > 0 do
+  defp call_with_pending_timeout(server, request, ms)
+       when is_integer(ms) and ms > 0 and ms <= @max_timeout do
     deadline = {:monotonic, :erlang.monotonic_time(:millisecond) + ms, false}
     call_with_deadline(server, request, deadline)
   end
@@ -434,15 +436,15 @@ defmodule Zeroconf.Server do
 
   defp gen_call_timeout_for_deadline({:monotonic, deadline_ms, _zero_ok?}) do
     remaining = max(deadline_ms - :erlang.monotonic_time(:millisecond), 0)
-    remaining + @call_timeout_grace
+    min(remaining + @call_timeout_grace, @max_timeout)
   end
 
   defp tight_gen_call_timeout_for_deadline({:relative, ms}) when is_integer(ms) and ms >= 0 do
-    ms
+    min(ms, @max_timeout)
   end
 
   defp tight_gen_call_timeout_for_deadline({:monotonic, deadline_ms, _zero_ok?}) do
-    max(deadline_ms - :erlang.monotonic_time(:millisecond), 0)
+    min(max(deadline_ms - :erlang.monotonic_time(:millisecond), 0), @max_timeout)
   end
 
   # ---------------------------------------------------------------------------
@@ -1813,7 +1815,10 @@ defmodule Zeroconf.Server do
     do: relative_deadline(opts_timeout)
 
   defp validate_deadline(:infinity), do: :ok
-  defp validate_deadline({:relative, ms}) when is_integer(ms) and ms >= 0, do: :ok
+
+  defp validate_deadline({:relative, ms})
+       when is_integer(ms) and ms >= 0 and ms <= @max_timeout,
+       do: :ok
 
   defp validate_deadline({:monotonic, deadline_ms, zero_ok?})
        when is_integer(deadline_ms) and is_boolean(zero_ok?),
@@ -1859,7 +1864,7 @@ defmodule Zeroconf.Server do
   defp timer_ms_for_deadline({:relative, ms}), do: ms
 
   defp timer_ms_for_deadline({:monotonic, deadline_ms, _zero_ok?}) do
-    max(deadline_ms - :erlang.monotonic_time(:millisecond), 0)
+    min(max(deadline_ms - :erlang.monotonic_time(:millisecond), 0), @max_timeout)
   end
 
   defp cancel_late_handle({:service_registered, handle, %Service{}}, registry, backend, bs) do
@@ -2197,7 +2202,7 @@ defmodule Zeroconf.Server do
   defp validate_family(other), do: {:error, Error.new(:invalid_option, {:family, other})}
 
   defp validate_timeout(:infinity), do: :ok
-  defp validate_timeout(ms) when is_integer(ms) and ms >= 0, do: :ok
+  defp validate_timeout(ms) when is_integer(ms) and ms >= 0 and ms <= @max_timeout, do: :ok
   defp validate_timeout(other), do: {:error, Error.new(:invalid_option, {:timeout, other})}
 
   defp validate_rr_type(t) when t in [:a, :aaaa, :txt, :ptr, :srv, :cname], do: :ok

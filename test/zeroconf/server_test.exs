@@ -245,7 +245,26 @@ defmodule Zeroconf.ServerTest do
                  interface_index: -1
                })
 
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, 5_000_000_000}}} =
+               Server.resolve_service_meta(
+                 server,
+                 %Instance{name: "Web", type: "_http._tcp"},
+                 timeout: 5_000_000_000
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, 5_000_000_000}}} =
+               Server.resolve_address(server, {192, 168, 1, 1}, timeout: 5_000_000_000)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, 5_000_000_000}}} =
+               Server.register_service(
+                 server,
+                 [name: "Web", type: "_http._tcp", port: 80],
+                 5_000_000_000
+               )
+
       refute_receive {:mock_backend, {:resolve_service_meta, _, _}}
+      refute_receive {:mock_backend, {:resolve_address, _, _}}
+      refute_receive {:mock_backend, {:register_service, _}}
     end
 
     test "registers and validates aliases and raw records" do
