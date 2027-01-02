@@ -8,6 +8,23 @@ defmodule Zeroconf.Stream do
   halts or `timeout` expires. Results are deduplicated as they arrive, and a
   timeout with no results yields an empty stream (`[]`) without raising.
 
+  ## Deadline and timeout semantics
+
+    * **Positive `:timeout` (milliseconds)** — computes a monotonic deadline
+      when enumeration starts and enforces it in both the watch-owning relay
+      process and the enumerator. Once the deadline is reached, the relay exits
+      immediately so `Zeroconf.Server` cancels the underlying backend watch
+      even while the consumer is busy or the stream is suspended, and the
+      enumerator halts before consuming another event. Any buffered events that
+      arrived before the deadline but remain unconsumed once the deadline
+      expires are discarded and flushed during cleanup.
+    * **Zero timeout (`timeout: 0`)** — treated as an immediately expired
+      deadline. Options are still validated up front, and enumerating the
+      stream halts immediately with `[]` without starting a backend watch.
+    * **Infinite timeout (`timeout: :infinity`)** — never expires by clock;
+      stays open until the backend signals `:done` or `{:error, _}`, the server
+      exits, or the consumer halts early (for example via `Enum.take/2`).
+
   Invalid caller options (such as negative timeouts, unknown address families,
   or malformed option lists) raise `%Zeroconf.Error{reason: :invalid_option}`
   up front rather than masking programming errors as empty timeouts.
@@ -65,6 +82,10 @@ defmodule Zeroconf.Stream do
   ## Options
 
     * `:timeout` — deadline in milliseconds (or `:infinity`), default `5_000`.
+      `0` halts immediately with `[]` without starting a watch; positive values
+      enforce a hard monotonic deadline across both watch ownership and event
+      consumption (discarding unconsumed buffered events once expired);
+      `:infinity` disables clock expiry.
     * `:family` — `:any` (default), `:inet`, or `:inet6`.
     * `:interface_index` — network interface index (`0` for all interfaces),
       default `0`.
@@ -110,6 +131,10 @@ defmodule Zeroconf.Stream do
   ## Options
 
     * `:timeout` — deadline in milliseconds (or `:infinity`), default `5_000`.
+      `0` halts immediately with `[]` without starting a watch; positive values
+      enforce a hard monotonic deadline across both watch ownership and event
+      consumption (discarding unconsumed buffered events once expired);
+      `:infinity` disables clock expiry.
     * `:class` — DNS record class, default `:in`.
     * `:interface_index` — network interface index (`0` for all interfaces),
       default `0`.
@@ -158,16 +183,19 @@ defmodule Zeroconf.Stream do
   # Resolve `server` once to a concrete PID (`target`) so monitor creation,
   # watch registration, and final cancellation all target the exact same server
   # incarnation across supervisor restarts. A per-enumeration relay owns the
-  # watch and monitors both the enumerator and `target`, preserving FIFO
-  # delivery of final events before server disconnect while allowing cleanup to
-  # stop forwarding synchronously even if `target` is busy or suspended.
+  # watch, enforces the monotonic deadline, and monitors both the enumerator
+  # and `target`, preserving FIFO delivery of final events before server
+  # disconnect while releasing the watch promptly on expiry or early halt even
+  # when the enumerator is busy or suspended.
+  defp start_watch(_server, 0, _start_fun), do: :halted
+
   defp start_watch(server, timeout, start_fun) do
     case GenServer.whereis(server) do
       target when is_pid(target) ->
         deadline = deadline_for(timeout)
-        server_deadline = server_deadline_for(deadline, timeout)
+        server_deadline = server_deadline_for(deadline)
         stream_tag = make_ref()
-        {relay_pid, relay_mon} = spawn_relay(self(), target, stream_tag)
+        {relay_pid, relay_mon} = spawn_relay(self(), target, stream_tag, deadline)
 
         result =
           try do
@@ -231,7 +259,14 @@ defmodule Zeroconf.Stream do
 
   defp next_address(:halted, _family), do: {:halt, :halted}
 
-  defp next_address(
+  defp next_address(%{deadline: deadline} = state, family) do
+    case remaining_ms(deadline) do
+      0 -> {:halt, state}
+      remaining -> receive_address(state, family, remaining)
+    end
+  end
+
+  defp receive_address(
          %{
            ref: ref,
            relay_mon: relay_mon,
@@ -239,23 +274,22 @@ defmodule Zeroconf.Stream do
            deadline: deadline,
            seen: seen
          } = state,
-         family
+         family,
+         remaining
        ) do
-    remaining = remaining_ms(deadline)
-
     receive do
       {^stream_tag, ^ref, {:address_added, ip, _if_idx}} ->
-        if matches_family?(ip, family) and not MapSet.member?(seen, ip) do
-          {[ip], %{state | seen: MapSet.put(seen, ip)}}
+        if deadline_expired?(deadline) do
+          {:halt, state}
         else
-          {[], state}
+          maybe_emit_address(ip, family, seen, state)
         end
 
       {^stream_tag, ^ref, {:address_removed, _ip, _if_idx}} ->
-        {[], state}
+        if deadline_expired?(deadline), do: {:halt, state}, else: {[], state}
 
       {^stream_tag, ^ref, :all_for_now} ->
-        {[], state}
+        if deadline_expired?(deadline), do: {:halt, state}, else: {[], state}
 
       {^stream_tag, ^ref, :done} ->
         {:halt, state}
@@ -271,34 +305,46 @@ defmodule Zeroconf.Stream do
     end
   end
 
+  defp maybe_emit_address(ip, family, seen, state) do
+    if matches_family?(ip, family) and not MapSet.member?(seen, ip) do
+      {[ip], %{state | seen: MapSet.put(seen, ip)}}
+    else
+      {[], state}
+    end
+  end
+
   defp next_record(:halted), do: {:halt, :halted}
 
-  defp next_record(
+  defp next_record(%{deadline: deadline} = state) do
+    case remaining_ms(deadline) do
+      0 -> {:halt, state}
+      remaining -> receive_record(state, remaining)
+    end
+  end
+
+  defp receive_record(
          %{
            ref: ref,
            relay_mon: relay_mon,
            stream_tag: stream_tag,
            deadline: deadline,
            seen: seen
-         } = state
+         } = state,
+         remaining
        ) do
-    remaining = remaining_ms(deadline)
-
     receive do
       {^stream_tag, ^ref, {:record_added, %Record{} = record}} ->
-        key = record_dedup_key(record)
-
-        if MapSet.member?(seen, key) do
-          {[], state}
+        if deadline_expired?(deadline) do
+          {:halt, state}
         else
-          {[record], %{state | seen: MapSet.put(seen, key)}}
+          maybe_emit_record(record, seen, state)
         end
 
       {^stream_tag, ^ref, {:record_removed, _record}} ->
-        {[], state}
+        if deadline_expired?(deadline), do: {:halt, state}, else: {[], state}
 
       {^stream_tag, ^ref, :all_for_now} ->
-        {[], state}
+        if deadline_expired?(deadline), do: {:halt, state}, else: {[], state}
 
       {^stream_tag, ^ref, :done} ->
         {:halt, state}
@@ -311,6 +357,16 @@ defmodule Zeroconf.Stream do
     after
       remaining ->
         {:halt, state}
+    end
+  end
+
+  defp maybe_emit_record(record, seen, state) do
+    key = record_dedup_key(record)
+
+    if MapSet.member?(seen, key) do
+      {[], state}
+    else
+      {[record], %{state | seen: MapSet.put(seen, key)}}
     end
   end
 
@@ -332,24 +388,41 @@ defmodule Zeroconf.Stream do
     flush_stream(stream_tag)
   end
 
-  defp spawn_relay(enumerator, target, stream_tag) do
+  defp spawn_relay(enumerator, target, stream_tag, deadline) do
     spawn_monitor(fn ->
       enum_mon = Process.monitor(enumerator)
       target_mon = Process.monitor(target)
-      relay_loop(enumerator, enum_mon, target_mon, stream_tag)
+      relay_loop(enumerator, enum_mon, target_mon, stream_tag, deadline)
     end)
   end
 
-  defp relay_loop(enumerator, enum_mon, target_mon, stream_tag) do
+  defp relay_loop(enumerator, enum_mon, target_mon, stream_tag, deadline) do
+    case remaining_ms(deadline) do
+      0 ->
+        :ok
+
+      remaining ->
+        relay_receive(enumerator, enum_mon, target_mon, stream_tag, deadline, remaining)
+    end
+  end
+
+  defp relay_receive(enumerator, enum_mon, target_mon, stream_tag, deadline, remaining) do
     receive do
       {:zeroconf, ref, event} ->
-        send(enumerator, {stream_tag, ref, event})
-        relay_loop(enumerator, enum_mon, target_mon, stream_tag)
+        if deadline_expired?(deadline) do
+          :ok
+        else
+          send(enumerator, {stream_tag, ref, event})
+          relay_loop(enumerator, enum_mon, target_mon, stream_tag, deadline)
+        end
 
       {:DOWN, ^enum_mon, :process, ^enumerator, _reason} ->
         :ok
 
       {:DOWN, ^target_mon, :process, _target, _reason} ->
+        :ok
+    after
+      remaining ->
         :ok
     end
   end
@@ -374,15 +447,17 @@ defmodule Zeroconf.Stream do
     end
   end
 
-  defp server_deadline_for(:infinity, _timeout), do: :infinity
-  defp server_deadline_for(deadline_ms, 0), do: {:monotonic, deadline_ms, true}
-  defp server_deadline_for(deadline_ms, _timeout), do: {:monotonic, deadline_ms, false}
+  defp server_deadline_for(:infinity), do: :infinity
+  defp server_deadline_for(deadline_ms), do: {:monotonic, deadline_ms, false}
 
   defp deadline_for(:infinity), do: :infinity
 
   defp deadline_for(ms) when is_integer(ms) and ms >= 0 do
     System.monotonic_time(:millisecond) + ms
   end
+
+  defp deadline_expired?(:infinity), do: false
+  defp deadline_expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
 
   defp remaining_ms(:infinity), do: :infinity
 
