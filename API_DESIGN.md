@@ -287,13 +287,29 @@ continuous discovery watch):
    rejected; use `:into` instead (`:owner` remains for publishing and low-level
    `Zeroconf.Server` calls).
 
+`browse_services/3` accepts the base service type (such as `"_http._tcp"`) and
+an optional portable `subtype:` filter carrying a single DNS-SD subtype label
+starting with `"_"` (`3..63` bytes with no `.`, `,`, `\`, whitespace, or ASCII
+control bytes, such as `"_admin"`, validated with the same single-label rules as
+`register_service/2` `:subtypes`; native Avahi `"_admin._sub._http._tcp"` and
+Bonjour `"_http._tcp,_admin"` wire syntax is rejected up front). Backends
+encode `:subtype` using their native daemon syntax and always emit
+`%Zeroconf.Instance{type: base_type}` (the base service type, never the
+subtype-qualified wire string) so discovered instances pass directly to
+`resolve_service/3`.
+
 ```elixir
 # Default lazy streams (yield event payloads directly; never yield :all_for_now or :done)
-Zeroconf.browse_services(zc, "_http._tcp", domain: "local", interface_index: 0, timeout: 3_000)
+Zeroconf.browse_services(zc, "_http._tcp",
+  domain: "local",
+  interface_index: 0,
+  subtype: "_admin",         # optional single DNS-SD subtype label
+  timeout: 3_000
+)
 |> Enum.to_list()
 # Yields:
-#   {:service_added, %Zeroconf.Instance{}}
-#   {:service_removed, %Zeroconf.Instance{}}
+#   {:service_added, %Zeroconf.Instance{type: "_http._tcp", ...}}
+#   {:service_removed, %Zeroconf.Instance{type: "_http._tcp", ...}}
 
 Zeroconf.browse_service_types(zc, domain: "local", interface_index: 0, timeout: :infinity)
 # Yields {:service_type_added | :service_type_removed, type, domain, interface_index}
@@ -309,6 +325,7 @@ Zeroconf.watch_record(zc, "myalias.local", :txt, class: :in, interface_index: 0)
   Zeroconf.browse_services(zc, "_http._tcp",
     domain: "local",
     interface_index: 0,
+    subtype: "_admin",
     timeout: 3_000,
     into: self()
   )

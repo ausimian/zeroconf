@@ -73,7 +73,8 @@ defmodule Zeroconf.Stream do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Returns a lazy stream of service discovery event payloads for `type`.
+  Returns a lazy stream of service discovery event payloads for base service
+  `type` (for example `"_http._tcp"`).
 
   Options are validated eagerly up front; the underlying `Zeroconf.Server`
   subscription starts when enumeration begins and cancels automatically on halt,
@@ -85,6 +86,11 @@ defmodule Zeroconf.Stream do
     * `:domain` — domain to browse (default `"local"`).
     * `:interface_index` — network interface index (`0` for all interfaces),
       default `0`.
+    * `:subtype` — optional portable single DNS-SD subtype label starting with
+      `"_"` (`3..63` bytes, for example `"_admin"`). Pass the base service type
+      as `type` rather than native Avahi (`"_admin._sub._http._tcp"`) or
+      Bonjour (`"_http._tcp,_admin"`) subtype syntax; emitted
+      `%Zeroconf.Instance{}` structs always carry the base service `type`.
     * `:timeout` — absolute deadline in milliseconds (`0..0xFFFF_FFFF`) or
       `:infinity` (default `:infinity`).
   """
@@ -94,6 +100,7 @@ defmodule Zeroconf.Stream do
     domain = Keyword.fetch!(parsed_opts, :domain)
     interface_index = Keyword.fetch!(parsed_opts, :interface_index)
     timeout = Keyword.fetch!(parsed_opts, :timeout)
+    subtype_opt = Keyword.take(parsed_opts, [:subtype])
 
     Stream.resource(
       fn ->
@@ -105,7 +112,7 @@ defmodule Zeroconf.Stream do
               domain: domain,
               interface_index: interface_index,
               owner: owner
-            ],
+            ] ++ subtype_opt,
             server_deadline,
             call_token
           )
@@ -838,8 +845,9 @@ defmodule Zeroconf.Stream do
   end
 
   defp validate_browse_services!(type, opts) do
-    with :ok <- Options.validate_non_empty_binary(type, :type),
-         {:ok, parsed_opts} <- Options.parse_browse_services_stream_opts(opts) do
+    with :ok <- Options.validate_browse_service_type(type),
+         {:ok, parsed_opts} <- Options.parse_browse_services_stream_opts(opts),
+         :ok <- Options.validate_browse_service_subtype_pair(type, parsed_opts) do
       parsed_opts
     else
       {:error, %Error{} = err} -> raise err

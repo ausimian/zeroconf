@@ -2823,8 +2823,25 @@ defmodule Zeroconf.ServerTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :tll}}} =
                Server.update_record(server, rec_ref, <<3, "k=2">>, tll: 60)
 
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtypes}}} =
+               Server.browse_services(server, "_http._tcp", subtypes: ["_admin"])
+
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
-               Server.browse_services(server, "_http._tcp", subtype: "_admin")
+               Server.browse_service_types(server, subtype: "_admin")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Server.browse_domains(server, subtype: "_admin")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Server.watch_record(server, "host.local", :txt, subtype: "_admin")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Server.register_service(server,
+                 name: "App",
+                 type: "_http._tcp",
+                 port: 4000,
+                 subtype: "_admin"
+               )
 
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :family}}} =
                Server.browse_service_types(server, family: :inet)
@@ -3485,6 +3502,118 @@ defmodule Zeroconf.ServerTest do
       s2_end = :sys.get_state(server2)
       assert s2_end.registry.refs == %{}
       assert s2_end.backend_state.next_id == 1
+    end
+  end
+
+  describe "browse_services :subtype option" do
+    test "forwards validated :subtype to backend when present and omits it when absent" do
+      server = start_server()
+
+      assert {:ok, ref_base} =
+               Server.browse_services(server, "_zctest._tcp",
+                 domain: "corp.",
+                 interface_index: 2,
+                 timeout: 500
+               )
+
+      assert_receive {:mock_backend, {:browse_services, "_zctest._tcp", base_opts}}
+      assert base_opts[:domain] == "corp."
+      assert base_opts[:interface_index] == 2
+      assert is_integer(base_opts[:deadline])
+      refute Keyword.has_key?(base_opts, :subtype)
+      refute Keyword.has_key?(base_opts, :timeout)
+      refute Keyword.has_key?(base_opts, :owner)
+
+      assert {:ok, ref_sub} =
+               Server.browse_services(server, "_zctest._tcp",
+                 subtype: "_admin",
+                 domain: "corp.",
+                 interface_index: 2,
+                 timeout: 500
+               )
+
+      assert_receive {:mock_backend, {:browse_services, "_zctest._tcp", sub_opts}}
+      assert sub_opts[:subtype] == "_admin"
+      assert sub_opts[:domain] == "corp."
+      assert sub_opts[:interface_index] == 2
+      assert is_integer(sub_opts[:deadline])
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id_base}}
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id_sub}}
+
+      inst = %Instance{name: "Panel", type: "_zctest._tcp", domain: "corp.", interface_index: 2}
+      send(server, {:mock_event, id_sub, {:service_added, inst}})
+      assert_receive {^ref_sub, {:service_added, ^inst}}
+
+      assert {:ok, %Service{name: "Panel", type: "_zctest._tcp"}} =
+               Server.resolve_service_meta(server, inst)
+
+      assert :ok = Server.cancel(server, ref_sub)
+      assert_receive {:mock_backend, {:backend_cancel, ^id_sub, 1}}
+      assert :ok = Server.cancel(server, ref_base)
+      assert_receive {:mock_backend, {:backend_cancel, ^id_base, 1}}
+    end
+
+    test "rejects invalid :subtype and embedded native subtype syntax in type before touching backend" do
+      server = start_server()
+
+      for bad_subtype <- [
+            nil,
+            "",
+            123,
+            "admin",
+            "_",
+            "_a",
+            "_admin\\",
+            <<"_a", 255>>,
+            "_a\u00A0b",
+            "_admin._sub._zctest._tcp",
+            ",_admin",
+            "_a._b"
+          ] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:subtype, ^bad_subtype}}} =
+                 Server.browse_services(server, "_zctest._tcp", subtype: bad_subtype)
+      end
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :subtype}}} =
+               Server.browse_services(server, "_zctest._tcp",
+                 subtype: "_admin",
+                 subtype: "_printer"
+               )
+
+      for bad_type <- [
+            "_admin._http._tcp",
+            "_sub._http._tcp",
+            "_admin._http._tcp.",
+            "_admin._http._udp",
+            "_admin._sub._zctest._tcp",
+            "_admin._SUB._http._tcp.",
+            ~S(_admin.\095sub._http._tcp),
+            "_zctest._tcp,_admin",
+            <<"_http._tc", 255>>,
+            "_http._tc\u00A0p"
+          ] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:type, ^bad_type}}} =
+                 Server.browse_services(server, bad_type)
+      end
+
+      for type <- ["_dns-sd._udp", "_DnS-Sd._UDP."],
+          subtype <- ["_services", "_SeRvIcEs"] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:subtype, ^subtype}}} =
+                 Server.browse_services(server, type, subtype: subtype)
+      end
+
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+
+      # Legitimate base service types whose first label is _sub and _services on ordinary types are accepted
+      for {service_type, opts} <- [
+            {"_sub._tcp", []},
+            {"_SuB._udp.", []},
+            {"_http._tcp", [subtype: "_services"]}
+          ] do
+        assert {:ok, ref} = Server.browse_services(server, service_type, opts)
+        assert_receive {:mock_backend, {:browse_services, ^service_type, _}}
+        assert :ok = Server.cancel(server, ref)
+      end
     end
   end
 

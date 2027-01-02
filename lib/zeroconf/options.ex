@@ -33,6 +33,12 @@ defmodule Zeroconf.Options do
     * `:timeout` — `:infinity` or `0..0xFFFF_FFFF`
     * `:family` — `:any | :inet | :inet6`
     * `:type` (domain browse) — `:browse | :register`
+    * `:subtype` (`browse_services`) — single portable UTF-8 DNS-SD subtype
+      label starting with `"_"` (`3..63` bytes; no `.`, `,`, `\\`, ASCII or
+      Unicode whitespace, or ASCII control bytes)
+    * `:subtypes` (`register_service`) — list of single portable UTF-8 DNS-SD
+      subtype labels starting with `"_"` (`3..63` bytes each; no `.`, `,`,
+      `\\`, ASCII or Unicode whitespace, or ASCII control bytes)
     * `:owner` — `pid()` (publishing and low-level `Zeroconf.Server` subscriptions)
     * `:into` — `pid()` (opting public discovery calls into `{ref, event}` messages)
     * `:auto_rename`, `:shared`, `:scoped` — `boolean()`
@@ -54,6 +60,8 @@ defmodule Zeroconf.Options do
 
   @default_ttl 120
   @default_timeout 5_000
+  @min_subtype_bytes 3
+  @max_label_bytes 63
   @max_u16 65_535
   @max_u32 0xFFFF_FFFF
 
@@ -73,16 +81,16 @@ defmodule Zeroconf.Options do
   @register_alias_keys [:interface_index, :ttl, :shared, :owner]
   @register_record_keys [:shared, :owner]
   @update_record_keys [:ttl]
-  @browse_services_keys [:domain, :interface_index, :timeout, :owner]
+  @browse_services_keys [:domain, :interface_index, :timeout, :subtype, :owner]
   @browse_service_types_keys [:domain, :interface_index, :timeout, :owner]
   @browse_domains_keys [:type, :interface_index, :timeout, :owner]
   @watch_record_keys [:class, :interface_index, :timeout, :owner]
   @watch_host_keys [:family, :interface_index, :owner]
-  @browse_services_stream_keys [:domain, :interface_index, :timeout]
+  @browse_services_stream_keys [:domain, :interface_index, :timeout, :subtype]
   @browse_service_types_stream_keys [:domain, :interface_index, :timeout]
   @browse_domains_stream_keys [:type, :interface_index, :timeout]
   @watch_record_stream_keys [:class, :interface_index, :timeout]
-  @public_browse_services_keys [:domain, :interface_index, :timeout, :into]
+  @public_browse_services_keys [:domain, :interface_index, :timeout, :subtype, :into]
   @public_browse_service_types_keys [:domain, :interface_index, :timeout, :into]
   @public_browse_domains_keys [:type, :interface_index, :timeout, :into]
   @public_watch_record_keys [:class, :interface_index, :timeout, :into]
@@ -230,7 +238,14 @@ defmodule Zeroconf.Options do
   @spec parse_browse_services_opts(term(), pid()) ::
           {:ok, pid(), keyword()} | {:error, Error.t()}
   def parse_browse_services_opts(opts, caller_pid) do
-    parse_browse_domain_if_opts(opts, @browse_services_keys, caller_pid)
+    with {:ok, map} <- parse_known_opts(opts, @browse_services_keys),
+         {:ok, parsed_opts} <- parse_browse_services_fields(map) do
+      owner = fetch_opt(map, :owner, caller_pid)
+
+      with :ok <- validate_owner(owner) do
+        {:ok, owner, parsed_opts}
+      end
+    end
   end
 
   @doc """
@@ -299,7 +314,9 @@ defmodule Zeroconf.Options do
   """
   @spec parse_browse_services_stream_opts(term()) :: {:ok, keyword()} | {:error, Error.t()}
   def parse_browse_services_stream_opts(opts) do
-    parse_browse_domain_if_stream_opts(opts, @browse_services_stream_keys)
+    with {:ok, map} <- parse_known_opts(opts, @browse_services_stream_keys) do
+      parse_browse_services_fields(map)
+    end
   end
 
   @doc """
@@ -340,7 +357,23 @@ defmodule Zeroconf.Options do
   """
   @spec parse_public_browse_services_opts(term()) :: discovery_opts_result()
   def parse_public_browse_services_opts(opts) do
-    parse_public_browse_domain_if_opts(opts, @public_browse_services_keys)
+    if has_into_opt?(opts) do
+      result =
+        with {:ok, map} <- parse_known_opts(opts, @public_browse_services_keys),
+             {:ok, parsed_opts} <- parse_browse_services_fields(map),
+             {:ok, pid} <- fetch_and_validate_into(map) do
+          {:ok, pid, parsed_opts}
+        end
+
+      {:into, result}
+    else
+      result =
+        with {:ok, map} <- parse_known_opts(opts, @public_browse_services_keys) do
+          parse_browse_services_fields(map)
+        end
+
+      {:stream, result}
+    end
   end
 
   @doc """
@@ -559,6 +592,66 @@ defmodule Zeroconf.Options do
   def validate_non_empty_binary(val, key), do: {:error, Error.new(:invalid_option, {key, val})}
 
   @doc """
+  Validates a base DNS-SD service type passed to `browse_services`.
+
+  Requires a valid UTF-8 string containing exactly two non-empty dot-separated
+  labels (with an optional single trailing `"."`, such as `"_http._tcp"`,
+  `"_sub._tcp"`, or `"_SuB._udp."`). Rejects 1-label, empty-label, and
+  3+-label forms (including `"_admin._http._tcp"`, `"_sub._http._tcp"`, and
+  Avahi `"_admin._sub._http._tcp"`), Bonjour `,` syntax, backslashes (`\\`),
+  invalid UTF-8, ASCII or Unicode whitespace, and ASCII control bytes. Pass the
+  base service type and supply any subtype filter via the portable `:subtype`
+  option.
+  """
+  @spec validate_browse_service_type(term()) :: :ok | {:error, Error.t()}
+  def validate_browse_service_type(type) when is_binary(type) and byte_size(type) > 0 do
+    if valid_utf8_portable_bytes?(type) and valid_two_label_type?(type, :label1_start) do
+      :ok
+    else
+      {:error, Error.new(:invalid_option, {:type, type})}
+    end
+  end
+
+  def validate_browse_service_type(other) do
+    {:error, Error.new(:invalid_option, {:type, other})}
+  end
+
+  @doc """
+  Validates a single portable UTF-8 DNS-SD subtype label starting with `"_"`
+  (`3..63` bytes, containing no `.`, `,`, `\\`, ASCII or Unicode whitespace, or
+  ASCII control bytes).
+  """
+  @spec validate_subtype(term()) :: :ok | {:error, Error.t()}
+  def validate_subtype(subtype) do
+    if valid_subtype_label?(subtype) do
+      :ok
+    else
+      {:error, Error.new(:invalid_option, {:subtype, subtype})}
+    end
+  end
+
+  @doc """
+  Validates that `type` and an optional `:subtype` in `parsed_opts` do not form
+  the reserved Bonjour service-type enumeration combination (`"_dns-sd._udp"`
+  with `subtype: "_services"`, case-insensitively, with or without a trailing
+  `"."`).
+  """
+  @spec validate_browse_service_subtype_pair(String.t(), keyword()) :: :ok | {:error, Error.t()}
+  def validate_browse_service_subtype_pair(type, parsed_opts) do
+    case fetch_kw_opt(parsed_opts, :subtype) do
+      :error ->
+        :ok
+
+      {:ok, subtype} ->
+        if dns_sd_udp_type?(type) and services_subtype?(subtype) do
+          {:error, Error.new(:invalid_option, {:subtype, subtype})}
+        else
+          :ok
+        end
+    end
+  end
+
+  @doc """
   Validates DNS record RDATA (`is_binary/1` and `byte_size <= 65_535`).
   """
   @spec validate_rdata(term()) :: :ok | {:error, Error.t()}
@@ -681,6 +774,31 @@ defmodule Zeroconf.Options do
         end
 
       {:stream, result}
+    end
+  end
+
+  defp parse_browse_services_fields(map) do
+    domain = fetch_opt(map, :domain, "local")
+    interface_index = fetch_opt(map, :interface_index, 0)
+    timeout = fetch_opt(map, :timeout, :infinity)
+
+    with :ok <- validate_binary(domain, :domain),
+         :ok <- validate_interface_index(interface_index),
+         :ok <- validate_timeout(timeout) do
+      maybe_put_subtype(map, domain, interface_index, timeout)
+    end
+  end
+
+  defp maybe_put_subtype(map, domain, interface_index, timeout) do
+    case Map.fetch(map, :subtype) do
+      :error ->
+        {:ok, [domain: domain, interface_index: interface_index, timeout: timeout]}
+
+      {:ok, subtype} ->
+        with :ok <- validate_subtype(subtype) do
+          {:ok,
+           [domain: domain, interface_index: interface_index, timeout: timeout, subtype: subtype]}
+        end
     end
   end
 
@@ -813,13 +931,151 @@ defmodule Zeroconf.Options do
   defp validate_owner(pid) when is_pid(pid), do: :ok
   defp validate_owner(other), do: {:error, Error.new(:invalid_option, {:owner, other})}
 
-  defp validate_subtypes([]), do: :ok
+  defp validate_subtypes(subtypes), do: do_validate_subtypes(subtypes, subtypes)
 
-  defp validate_subtypes([subtype | rest]) when is_binary(subtype) and byte_size(subtype) > 0 do
-    validate_subtypes(rest)
+  defp do_validate_subtypes([], _orig), do: :ok
+
+  defp do_validate_subtypes([subtype | rest], orig) do
+    if valid_subtype_label?(subtype) do
+      do_validate_subtypes(rest, orig)
+    else
+      {:error, Error.new(:invalid_option, {:subtypes, orig})}
+    end
   end
 
-  defp validate_subtypes(other), do: {:error, Error.new(:invalid_option, {:subtypes, other})}
+  defp do_validate_subtypes(_other, orig) do
+    {:error, Error.new(:invalid_option, {:subtypes, orig})}
+  end
+
+  defp valid_subtype_label?(<<"_", rest::binary>> = label)
+       when byte_size(label) >= @min_subtype_bytes and byte_size(label) <= @max_label_bytes do
+    valid_utf8_portable_bytes?(rest) and no_dot?(rest)
+  end
+
+  defp valid_subtype_label?(_other), do: false
+
+  defp no_dot?(<<>>), do: true
+  defp no_dot?(<<?., _rest::binary>>), do: false
+  defp no_dot?(<<_byte, rest::binary>>), do: no_dot?(rest)
+
+  defp valid_two_label_type?(<<>>, :label2_body), do: true
+  defp valid_two_label_type?(<<?.>>, :label2_body), do: true
+  defp valid_two_label_type?(<<>>, _state), do: false
+
+  defp valid_two_label_type?(<<?., rest::binary>>, :label1_body) do
+    valid_two_label_type?(rest, :label2_start)
+  end
+
+  defp valid_two_label_type?(<<?., _rest::binary>>, _state), do: false
+
+  defp valid_two_label_type?(<<?_, s, u, b>>, :label2_start)
+       when (s == ?s or s == ?S) and (u == ?u or u == ?U) and (b == ?b or b == ?B),
+       do: false
+
+  defp valid_two_label_type?(<<?_, s, u, b, ?.>>, :label2_start)
+       when (s == ?s or s == ?S) and (u == ?u or u == ?U) and (b == ?b or b == ?B),
+       do: false
+
+  defp valid_two_label_type?(<<_byte, rest::binary>>, state) do
+    valid_two_label_type?(rest, advance_type_label_state(state))
+  end
+
+  defp advance_type_label_state(:label1_start), do: :label1_body
+  defp advance_type_label_state(:label1_body), do: :label1_body
+  defp advance_type_label_state(:label2_start), do: :label2_body
+  defp advance_type_label_state(:label2_body), do: :label2_body
+
+  defp valid_utf8_portable_bytes?(<<>>), do: true
+
+  defp valid_utf8_portable_bytes?(<<b1, rest::binary>>) when b1 < 0x80 do
+    valid_ascii_portable_byte?(b1) and valid_utf8_portable_bytes?(rest)
+  end
+
+  defp valid_utf8_portable_bytes?(<<b1, b2, rest::binary>>) when b1 >= 0xC2 and b1 <= 0xDF do
+    valid_utf8_2byte_non_ws?(b1, b2) and valid_utf8_portable_bytes?(rest)
+  end
+
+  defp valid_utf8_portable_bytes?(<<b1, b2, b3, rest::binary>>) when b1 >= 0xE0 and b1 <= 0xEF do
+    valid_utf8_3byte_non_ws?(b1, b2, b3) and valid_utf8_portable_bytes?(rest)
+  end
+
+  defp valid_utf8_portable_bytes?(<<b1, b2, b3, b4, rest::binary>>)
+       when b1 >= 0xF0 and b1 <= 0xF4 do
+    valid_utf8_4byte?(b1, b2, b3, b4) and valid_utf8_portable_bytes?(rest)
+  end
+
+  defp valid_utf8_portable_bytes?(_invalid), do: false
+
+  defp valid_ascii_portable_byte?(b1)
+       when b1 <= 0x20 or b1 == 0x7F or b1 == ?, or b1 == ?\\,
+       do: false
+
+  defp valid_ascii_portable_byte?(_b1), do: true
+
+  defp valid_utf8_2byte_non_ws?(0xC2, 0x85), do: false
+  defp valid_utf8_2byte_non_ws?(0xC2, 0xA0), do: false
+  defp valid_utf8_2byte_non_ws?(_b1, b2), do: utf8_cont?(b2)
+
+  defp valid_utf8_3byte_non_ws?(b1, b2, b3) do
+    utf8_cont?(b2) and utf8_cont?(b3) and valid_utf8_3byte?(b1, b2) and
+      not unicode_whitespace_3byte?(b1, b2, b3)
+  end
+
+  defp valid_utf8_4byte?(b1, b2, b3, b4) do
+    utf8_cont?(b2) and utf8_cont?(b3) and utf8_cont?(b4) and valid_utf8_4byte_lead?(b1, b2)
+  end
+
+  defp utf8_cont?(b), do: b >= 0x80 and b <= 0xBF
+
+  defp valid_utf8_3byte?(0xE0, b2), do: b2 >= 0xA0
+  defp valid_utf8_3byte?(0xED, b2), do: b2 <= 0x9F
+  defp valid_utf8_3byte?(_b1, _b2), do: true
+
+  defp valid_utf8_4byte_lead?(0xF0, b2), do: b2 >= 0x90
+  defp valid_utf8_4byte_lead?(0xF4, b2), do: b2 <= 0x8F
+  defp valid_utf8_4byte_lead?(_b1, _b2), do: true
+
+  defp unicode_whitespace_3byte?(0xE1, 0x9A, 0x80), do: true
+  defp unicode_whitespace_3byte?(0xE1, 0xA0, 0x8E), do: true
+  defp unicode_whitespace_3byte?(0xE2, 0x80, b3) when b3 >= 0x80 and b3 <= 0x8A, do: true
+  defp unicode_whitespace_3byte?(0xE2, 0x80, 0xA8), do: true
+  defp unicode_whitespace_3byte?(0xE2, 0x80, 0xA9), do: true
+  defp unicode_whitespace_3byte?(0xE2, 0x80, 0xAF), do: true
+  defp unicode_whitespace_3byte?(0xE2, 0x81, 0x9F), do: true
+  defp unicode_whitespace_3byte?(0xE3, 0x80, 0x80), do: true
+  defp unicode_whitespace_3byte?(_b1, _b2, _b3), do: false
+
+  defp fetch_kw_opt([], _key), do: :error
+  defp fetch_kw_opt([{key, val} | _rest], key), do: {:ok, val}
+  defp fetch_kw_opt([_other | rest], key), do: fetch_kw_opt(rest, key)
+
+  defp dns_sd_udp_type?(type) when byte_size(type) == 12 do
+    ascii_ieq?(type, "_dns-sd._udp")
+  end
+
+  defp dns_sd_udp_type?(type) when byte_size(type) == 13 do
+    ascii_ieq?(type, "_dns-sd._udp.")
+  end
+
+  defp dns_sd_udp_type?(_other), do: false
+
+  defp services_subtype?(subtype) when byte_size(subtype) == 9 do
+    ascii_ieq?(subtype, "_services")
+  end
+
+  defp services_subtype?(_other), do: false
+
+  defp ascii_ieq?(<<>>, <<>>), do: true
+
+  defp ascii_ieq?(<<b1, r1::binary>>, <<b2, r2::binary>>) do
+    ascii_byte_ieq?(b1, b2) and ascii_ieq?(r1, r2)
+  end
+
+  defp ascii_ieq?(_a, _b), do: false
+
+  defp ascii_byte_ieq?(b, b), do: true
+  defp ascii_byte_ieq?(b1, b2) when b2 >= ?a and b2 <= ?z and b1 == b2 - 32, do: true
+  defp ascii_byte_ieq?(_b1, _b2), do: false
 
   defp validate_domain_browse_type(:browse), do: :ok
   defp validate_domain_browse_type(:register), do: :ok

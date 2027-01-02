@@ -88,8 +88,26 @@ defmodule Zeroconf.OptionsTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :shared}}} =
                Options.parse_update_record_opts(shared: true)
 
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtypes}}} =
+               Options.parse_browse_services_opts([subtypes: ["_admin"]], caller)
+
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
-               Options.parse_browse_services_opts([subtype: "_admin"], caller)
+               Options.parse_register_service_opts(
+                 [name: "App", type: "_http._tcp", port: 80, subtype: "_admin"],
+                 caller
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Options.parse_browse_service_types_opts([subtype: "_admin"], caller)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Options.parse_browse_domains_opts([subtype: "_admin"], caller)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Options.parse_watch_record_opts([subtype: "_admin"], caller)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Options.parse_watch_host_opts([subtype: "_admin"], caller)
 
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :family}}} =
                Options.parse_browse_service_types_opts([family: :inet], caller)
@@ -416,6 +434,240 @@ defmodule Zeroconf.OptionsTest do
 
       assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :scoped}}} =
                Options.parse_resolve_host_opts(scoped: true, scoped: false)
+    end
+  end
+
+  describe "browse_services :subtype and base type validation" do
+    test "accepts valid single-label :subtype and omits :subtype when not provided" do
+      caller = self()
+      max_label = "_" <> String.duplicate("a", 62)
+
+      assert {:ok, ^caller, [domain: "local", interface_index: 0, timeout: :infinity]} =
+               Options.parse_browse_services_opts([], caller)
+
+      assert {:ok, [domain: "local", interface_index: 0, timeout: :infinity]} ==
+               Options.parse_browse_services_stream_opts([])
+
+      assert {:stream, {:ok, [domain: "local", interface_index: 0, timeout: :infinity]}} ==
+               Options.parse_public_browse_services_opts([])
+
+      for label <- ["_ab", "_admin", "_printer", "_café", max_label] do
+        assert :ok == Options.validate_subtype(label)
+
+        assert {:ok, ^caller,
+                [domain: "corp.", interface_index: 2, timeout: 500, subtype: ^label]} =
+                 Options.parse_browse_services_opts(
+                   [domain: "corp.", interface_index: 2, timeout: 500, subtype: label],
+                   caller
+                 )
+
+        assert {:ok, [domain: "local", interface_index: 0, timeout: 250, subtype: ^label]} =
+                 Options.parse_browse_services_stream_opts(subtype: label, timeout: 250)
+
+        assert {:stream,
+                {:ok, [domain: "local", interface_index: 0, timeout: :infinity, subtype: ^label]}} =
+                 Options.parse_public_browse_services_opts(subtype: label)
+
+        assert {:into,
+                {:ok, ^caller,
+                 [domain: "local", interface_index: 1, timeout: 300, subtype: ^label]}} =
+                 Options.parse_public_browse_services_opts(
+                   subtype: label,
+                   interface_index: 1,
+                   timeout: 300,
+                   into: caller
+                 )
+      end
+    end
+
+    test "rejects invalid and duplicate :subtype values and enforces identical rules on register_service :subtypes" do
+      caller = self()
+      too_long = "_" <> String.duplicate("a", 63)
+
+      invalid_labels = [
+        nil,
+        "",
+        123,
+        :_admin,
+        "admin",
+        "_",
+        "_a",
+        "_admin\\",
+        ~S(_admin\095sub),
+        "_admin._sub._zctest._tcp",
+        ",_admin",
+        "_a._b",
+        "_a,_b",
+        " _admin",
+        "_admin ",
+        "_admin\t",
+        "_admin\n",
+        "_admin\r",
+        <<0, "_admin">>,
+        <<"_admin", 0x7F>>,
+        <<"_a", 255>>,
+        <<"_a", 0xED, 0xA0, 0x80>>,
+        "_a\u00A0b",
+        "_a\u2003b",
+        "_a\u3000b",
+        too_long
+      ]
+
+      for bad <- invalid_labels do
+        assert {:error, %Error{reason: :invalid_option, detail: {:subtype, ^bad}}} =
+                 Options.validate_subtype(bad)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:subtype, ^bad}}} =
+                 Options.parse_browse_services_opts([subtype: bad], caller)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:subtype, ^bad}}} =
+                 Options.parse_browse_services_stream_opts(subtype: bad)
+
+        assert {:stream, {:error, %Error{reason: :invalid_option, detail: {:subtype, ^bad}}}} =
+                 Options.parse_public_browse_services_opts(subtype: bad)
+
+        assert {:into, {:error, %Error{reason: :invalid_option, detail: {:subtype, ^bad}}}} =
+                 Options.parse_public_browse_services_opts(subtype: bad, into: caller)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:subtypes, [^bad]}}} =
+                 Options.parse_register_service_opts(
+                   [name: "App", type: "_http._tcp", port: 80, subtypes: [bad]],
+                   caller
+                 )
+      end
+
+      assert {:ok, ^caller, reg_opts} =
+               Options.parse_register_service_opts(
+                 [name: "App", type: "_http._tcp", port: 80, subtypes: ["_admin", "_printer"]],
+                 caller
+               )
+
+      assert reg_opts[:subtypes] == ["_admin", "_printer"]
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :subtype}}} =
+               Options.parse_browse_services_opts(
+                 [subtype: "_admin", subtype: "_printer"],
+                 caller
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :subtype}}} =
+               Options.parse_browse_services_stream_opts(subtype: "_admin", subtype: "_printer")
+
+      assert {:stream,
+              {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :subtype}}}} =
+               Options.parse_public_browse_services_opts(subtype: "_admin", subtype: "_printer")
+
+      assert {:into,
+              {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :subtype}}}} =
+               Options.parse_public_browse_services_opts(
+                 subtype: "_admin",
+                 subtype: "_printer",
+                 into: caller
+               )
+    end
+
+    test "rejects :subtype as unknown on non-browse_services stream and public discovery parsers" do
+      pid = self()
+
+      for stream_parser <- [
+            &Options.parse_browse_service_types_stream_opts/1,
+            &Options.parse_browse_domains_stream_opts/1,
+            &Options.parse_watch_record_stream_opts/1
+          ] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+                 stream_parser.(subtype: "_admin")
+      end
+
+      for public_parser <- [
+            &Options.parse_public_browse_service_types_opts/1,
+            &Options.parse_public_browse_domains_opts/1,
+            &Options.parse_public_watch_record_opts/1
+          ] do
+        assert {:stream,
+                {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}}} =
+                 public_parser.(subtype: "_admin")
+
+        assert {:into,
+                {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}}} =
+                 public_parser.(subtype: "_admin", into: pid)
+      end
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Options.parse_resolve_service_opts(subtype: "_admin")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Options.parse_resolve_host_opts(subtype: "_admin")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Options.parse_query_record_opts(subtype: "_admin")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Options.parse_resolve_address_opts(subtype: "_admin")
+    end
+
+    test "validate_browse_service_type/1 accepts base service types and rejects embedded native subtype syntax" do
+      for valid <- [
+            "_http._tcp",
+            "_zctest._tcp",
+            "_http._udp",
+            "_http._tcp.",
+            "_foo_sub._tcp",
+            "_café._tcp",
+            "_sub._tcp",
+            "_SuB._udp."
+          ] do
+        assert :ok == Options.validate_browse_service_type(valid)
+      end
+
+      for bad <- [
+            "",
+            nil,
+            123,
+            :_http,
+            "_http",
+            "_http.",
+            "._tcp",
+            "_http.._tcp",
+            "_http._tcp..",
+            "_admin._http._tcp",
+            "_sub._http._tcp",
+            "_admin._http._tcp.",
+            "_admin._http._udp",
+            "_admin._sub._http._tcp",
+            "_admin._sub._zctest._tcp",
+            "_admin._SUB._http._tcp.",
+            "_admin._SUB._zctest._tcp",
+            "_admin._sub",
+            ~S(_admin.\095sub._http._tcp),
+            "_http._tcp,_admin",
+            "_zctest._tcp,_admin",
+            "_http._tcp ",
+            "_http._tcp\n",
+            "_http._tc\u00A0p",
+            <<"_http._tc", 255>>
+          ] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:type, ^bad}}} =
+                 Options.validate_browse_service_type(bad)
+      end
+    end
+
+    test "validate_browse_service_subtype_pair/2 rejects reserved _dns-sd._udp + _services combination" do
+      for type <- ["_dns-sd._udp", "_dns-sd._udp.", "_DnS-Sd._UDP", "_DnS-Sd._UDP."],
+          subtype <- ["_services", "_SeRvIcEs", "_SERVICES"] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:subtype, ^subtype}}} =
+                 Options.validate_browse_service_subtype_pair(type, subtype: subtype)
+      end
+
+      assert :ok == Options.validate_browse_service_subtype_pair("_dns-sd._udp", [])
+
+      assert :ok ==
+               Options.validate_browse_service_subtype_pair("_dns-sd._udp", subtype: "_admin")
+
+      assert :ok ==
+               Options.validate_browse_service_subtype_pair("_http._tcp", subtype: "_services")
+
+      assert :ok ==
+               Options.validate_browse_service_subtype_pair("_http._tcp", subtype: "_SeRvIcEs")
     end
   end
 end

@@ -911,4 +911,185 @@ defmodule ZeroconfTest do
       assert state.registry.monitors == %{}
     end
   end
+
+  describe "portable subtype filtering in browse_services/3" do
+    test "forwards :subtype in both stream and into: pid modes, resolves base-type instances, and cancels cleanly" do
+      ip = {192, 168, 1, 77}
+
+      inst = %Instance{
+        name: "Admin Panel",
+        type: "_zctest._tcp",
+        domain: "corp.",
+        interface_index: 4
+      }
+
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [
+            notify: self(),
+            browse_services_events: [{:service_added, inst}],
+            watch_host_events: [{:address_added, ip, 4}, :done]
+          ]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      # 1. Lazy stream mode with subtype:, domain:, interface_index:, and timeout:
+      stream =
+        Zeroconf.browse_services(zc, "_zctest._tcp",
+          subtype: "_admin",
+          domain: "corp.",
+          interface_index: 4,
+          timeout: 500
+        )
+
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+
+      assert [{:service_added, ^inst}] = Enum.take(stream, 1)
+      assert_receive {:mock_backend, {:browse_services, "_zctest._tcp", stream_opts}}
+      assert stream_opts[:subtype] == "_admin"
+      assert stream_opts[:domain] == "corp."
+      assert stream_opts[:interface_index] == 4
+      assert is_integer(stream_opts[:deadline])
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+
+      # Resolving the emitted base-type %Instance{} works directly
+      assert {:ok, %Service{name: "Admin Panel", type: "_zctest._tcp"} = svc} =
+               Zeroconf.resolve_service(zc, inst, timeout: 500)
+
+      assert [^ip] = Enum.to_list(svc.addresses)
+      assert_receive {:mock_backend, {:backend_cancel, 2, 1}}
+
+      # 2. Message mode (`into: pid`) with subtype:, domain:, interface_index:, and timeout:
+      assert {:ok, ref} =
+               Zeroconf.browse_services(zc, "_zctest._tcp",
+                 subtype: "_admin",
+                 domain: "corp.",
+                 interface_index: 4,
+                 timeout: 500,
+                 into: self()
+               )
+
+      assert_receive {:mock_backend, {:browse_services, "_zctest._tcp", into_opts}}
+      assert into_opts[:subtype] == "_admin"
+      assert into_opts[:domain] == "corp."
+      assert into_opts[:interface_index] == 4
+      assert is_integer(into_opts[:deadline])
+      assert_receive {^ref, {:service_added, ^inst}}
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+      assert_receive {:mock_backend, {:backend_cancel, 3, 1}}
+
+      # 3. Omitting :subtype does not include :subtype in backend opts
+      assert {:ok, plain_ref} = Zeroconf.browse_services(zc, "_zctest._tcp", into: self())
+      assert_receive {:mock_backend, {:browse_services, "_zctest._tcp", plain_opts}}
+      refute Keyword.has_key?(plain_opts, :subtype)
+      assert :ok = Zeroconf.cancel(zc, plain_ref)
+
+      # 4. Legitimate _sub base types and _services on ordinary types work in both modes
+      for {service_type, extra_opts} <- [
+            {"_sub._tcp", []},
+            {"_SuB._udp.", []},
+            {"_http._tcp", [subtype: "_services"]}
+          ] do
+        assert [{:service_added, ^inst}] =
+                 Zeroconf.browse_services(zc, service_type, [{:timeout, 500} | extra_opts])
+                 |> Enum.take(1)
+
+        assert_receive {:mock_backend, {:browse_services, ^service_type, _}}
+
+        assert {:ok, sub_type_ref} =
+                 Zeroconf.browse_services(zc, service_type, [{:into, self()} | extra_opts])
+
+        assert_receive {:mock_backend, {:browse_services, ^service_type, _}}
+        assert :ok = Zeroconf.cancel(zc, sub_type_ref)
+      end
+    end
+
+    test "rejects invalid :subtype and embedded native subtype syntax before touching backend" do
+      {:ok, zc} = Zeroconf.start_link(backend: MockBackend, backend_opts: [notify: self()])
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      for bad_subtype <- [
+            nil,
+            "",
+            123,
+            "admin",
+            "_",
+            "_a",
+            "_admin\\",
+            <<"_a", 255>>,
+            "_a\u00A0b",
+            "_admin._sub._zctest._tcp",
+            ",_admin",
+            "_a._b"
+          ] do
+        err =
+          assert_raise Error, fn ->
+            Zeroconf.browse_services(zc, "_zctest._tcp", subtype: bad_subtype)
+          end
+
+        assert err.reason == :invalid_option
+        assert err.detail == {:subtype, bad_subtype}
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:subtype, ^bad_subtype}}} =
+                 Zeroconf.browse_services(zc, "_zctest._tcp", subtype: bad_subtype, into: self())
+      end
+
+      for bad_type <- [
+            "_admin._http._tcp",
+            "_sub._http._tcp",
+            "_admin._http._tcp.",
+            "_admin._http._udp",
+            "_admin._sub._zctest._tcp",
+            "_admin._SUB._http._tcp.",
+            ~S(_admin.\095sub._http._tcp),
+            "_zctest._tcp,_admin",
+            <<"_http._tc", 255>>,
+            "_http._tc\u00A0p"
+          ] do
+        err =
+          assert_raise Error, fn ->
+            Zeroconf.browse_services(zc, bad_type)
+          end
+
+        assert err.reason == :invalid_option
+        assert err.detail == {:type, bad_type}
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:type, ^bad_type}}} =
+                 Zeroconf.browse_services(zc, bad_type, into: self())
+      end
+
+      for type <- ["_dns-sd._udp", "_DnS-Sd._UDP."],
+          subtype <- ["_services", "_SeRvIcEs"] do
+        err =
+          assert_raise Error, fn ->
+            Zeroconf.browse_services(zc, type, subtype: subtype)
+          end
+
+        assert err.reason == :invalid_option
+        assert err.detail == {:subtype, subtype}
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:subtype, ^subtype}}} =
+                 Zeroconf.browse_services(zc, type, subtype: subtype, into: self())
+      end
+
+      # :subtype remains rejected on other discovery functions
+      for call <- [
+            fn -> Zeroconf.browse_service_types(zc, subtype: "_admin") end,
+            fn -> Zeroconf.browse_domains(zc, subtype: "_admin") end,
+            fn -> Zeroconf.watch_record(zc, "app.local", :txt, subtype: "_admin") end
+          ] do
+        err = assert_raise Error, call
+        assert err.reason == :invalid_option
+        assert err.detail == {:unknown_option, :subtype}
+      end
+
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+      refute_receive {:mock_backend, {:browse_service_types, _}}
+      refute_receive {:mock_backend, {:browse_domains, _}}
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
+    end
+  end
 end
