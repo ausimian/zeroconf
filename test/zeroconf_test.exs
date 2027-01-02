@@ -108,12 +108,15 @@ defmodule ZeroconfTest do
       assert :ok = Zeroconf.update_record(zc, rref, <<3, "k=2">>, ttl: 60)
       assert :ok = Zeroconf.cancel(zc, rref)
 
-      # Browsing & watching
-      assert {:ok, b1} = Zeroconf.browse_services(zc, "_http._tcp")
-      assert {:ok, b2} = Zeroconf.browse_service_types(zc)
-      assert {:ok, b3} = Zeroconf.browse_domains(zc)
-      assert {:ok, w1} = Zeroconf.watch_record(zc, "myalias.local", :txt)
+      # Browsing & watching (lazy stream default + into: pid message mode)
+      assert {:ok, b1} = Zeroconf.browse_services(zc, "_http._tcp", into: self())
+      assert {:ok, b2} = Zeroconf.browse_service_types(zc, into: self())
+      assert {:ok, b3} = Zeroconf.browse_domains(zc, into: self())
+      assert {:ok, w1} = Zeroconf.watch_record(zc, "myalias.local", :txt, into: self())
       for ref <- [b1, b2, b3, w1], do: assert(:ok = Zeroconf.cancel(zc, ref))
+
+      assert [{:record_added, ^rec}] =
+               Zeroconf.watch_record(zc, "myalias.local", :txt) |> Enum.to_list()
 
       # Resolution & streams
       inst = %Instance{name: "Demo", type: "_http._tcp", domain: "local", interface_index: 4}
@@ -132,6 +135,429 @@ defmodule ZeroconfTest do
 
       {:ok, minimal} = Zeroconf.start_link(backend: MinimalBackend)
       assert {:error, %Error{reason: :unsupported}} = Zeroconf.reconfirm_record(minimal, rec)
+    end
+  end
+
+  describe "discovery lazy stream mode (default)" do
+    test "all four discovery functions are lazy, yield event payloads across :all_for_now, re-enumerate, and clean up on halt" do
+      inst1 = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 1}
+      inst2 = %Instance{name: "API", type: "_http._tcp", domain: "local", interface_index: 1}
+      rec1 = %Record{name: "app.local", type: :txt, rdata: <<3, "v=1">>}
+      rec2 = %Record{name: "app.local", type: :txt, rdata: <<3, "v=2">>}
+
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [
+            notify: self(),
+            browse_services_events: [
+              {:service_added, inst1},
+              :all_for_now,
+              {:service_removed, inst1},
+              {:service_added, inst2}
+            ],
+            browse_service_types_events: [
+              {:service_type_added, "_http._tcp", "local", 0},
+              :all_for_now,
+              {:service_type_removed, "_http._tcp", "local", 0}
+            ],
+            browse_domains_events: [
+              {:domain_added, "local", 0},
+              :all_for_now,
+              {:domain_removed, "local", 0}
+            ],
+            watch_record_events: [
+              {:record_added, rec1},
+              :all_for_now,
+              {:record_removed, rec1},
+              {:record_added, rec2}
+            ]
+          ]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      s_services = Zeroconf.browse_services(zc, "_http._tcp")
+      s_types = Zeroconf.browse_service_types(zc)
+      s_domains = Zeroconf.browse_domains(zc)
+      s_records = Zeroconf.watch_record(zc, "app.local", :txt)
+
+      # Zero backend calls before enumeration
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+      refute_receive {:mock_backend, {:browse_service_types, _}}
+      refute_receive {:mock_backend, {:browse_domains, _}}
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
+
+      assert [
+               {:service_added, ^inst1},
+               :all_for_now,
+               {:service_removed, ^inst1},
+               {:service_added, ^inst2}
+             ] = Enum.take(s_services, 4)
+
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id1}}
+      assert_receive {:mock_backend, {:backend_cancel, ^id1, 1}}
+
+      # Re-enumeration opens a fresh subscription
+      assert [{:service_added, ^inst1}] = Enum.take(s_services, 1)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id2}}
+      assert id2 != id1
+      assert_receive {:mock_backend, {:backend_cancel, ^id2, 1}}
+
+      assert [
+               {:service_type_added, "_http._tcp", "local", 0},
+               :all_for_now,
+               {:service_type_removed, "_http._tcp", "local", 0}
+             ] = Enum.take(s_types, 3)
+
+      assert_receive {:mock_backend, {:handle_allocated, :browse_service_types, tid}}
+      assert_receive {:mock_backend, {:backend_cancel, ^tid, 1}}
+
+      assert [
+               {:domain_added, "local", 0},
+               :all_for_now,
+               {:domain_removed, "local", 0}
+             ] = Enum.take(s_domains, 3)
+
+      assert_receive {:mock_backend, {:handle_allocated, :browse_domains, did}}
+      assert_receive {:mock_backend, {:backend_cancel, ^did, 1}}
+
+      assert [
+               {:record_added, ^rec1},
+               :all_for_now,
+               {:record_removed, ^rec1},
+               {:record_added, ^rec2}
+             ] = Enum.take(s_records, 4)
+
+      assert_receive {:mock_backend, {:handle_allocated, :watch_record, rid, _, _, _}}
+      assert_receive {:mock_backend, {:backend_cancel, ^rid, 1}}
+
+      state = :sys.get_state(zc)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+    end
+
+    test "raises %Zeroconf.Error{} on startup failure, runtime error event, and server disconnect" do
+      err = Error.new(:daemon_error, :browse_failed)
+
+      {:ok, fail_zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [browse_services_error: err]
+        )
+
+      stream = Zeroconf.browse_services(fail_zc, "_http._tcp")
+      assert assert_raise(Error, fn -> Enum.to_list(stream) end) == err
+
+      {:ok, rt_zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [notify: self(), browse_domains_events: [{:error, err}]]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      assert assert_raise(Error, fn ->
+               Zeroconf.browse_domains(rt_zc) |> Enum.to_list()
+             end) == err
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+
+      Process.flag(:trap_exit, true)
+
+      {:ok, disc_zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [notify: self()]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      task =
+        Task.async(fn ->
+          assert_raise Error, fn ->
+            Zeroconf.browse_service_types(disc_zc) |> Enum.to_list()
+          end
+        end)
+
+      assert_receive {:mock_backend, {:handle_allocated, :browse_service_types, _id}}
+      assert :ok = GenServer.stop(disc_zc, :normal)
+      raised = Task.await(task, 1_000)
+      assert raised.reason == :disconnected
+      assert raised.detail == :normal
+      assert_receive {:EXIT, ^disc_zc, :normal}
+    end
+  end
+
+  describe "discovery immediate message mode (`into: pid`)" do
+    defmodule TestDiscoveryReceiver do
+      use GenServer
+
+      def start_link(zc, notify) do
+        GenServer.start_link(__MODULE__, {zc, notify})
+      end
+
+      @impl GenServer
+      def init({zc, notify}) do
+        {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self())
+        send(notify, {:subscribed, ref})
+        {:ok, %{zc: zc, ref: ref, notify: notify}}
+      end
+
+      @impl GenServer
+      def handle_info({ref, event}, %{ref: ref, notify: notify} = state) do
+        send(notify, {:received_event, ref, event})
+        {:noreply, state}
+      end
+    end
+
+    test "subscribes immediately, delivers {ref, event}, and cancels via cancel/2 for all four functions" do
+      inst = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 0}
+      rec = %Record{name: "app.local", type: :txt, rdata: <<3, "k=v">>}
+
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [
+            notify: self(),
+            browse_services_events: [{:service_added, inst}],
+            browse_service_types_events: [{:service_type_added, "_http._tcp", "local", 0}],
+            browse_domains_events: [{:domain_added, "local", 0}],
+            watch_record_events: [{:record_added, rec}]
+          ]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      assert {:ok, sref} = Zeroconf.browse_services(zc, "_http._tcp", into: self())
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, sid}}
+      assert_receive {^sref, {:service_added, ^inst}}
+      assert :ok = Zeroconf.cancel(zc, sref)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, sref)
+      assert_receive {:mock_backend, {:backend_cancel, ^sid, 1}}
+
+      assert {:ok, tref} = Zeroconf.browse_service_types(zc, into: self())
+      assert_receive {:mock_backend, {:handle_allocated, :browse_service_types, tid}}
+      assert_receive {^tref, {:service_type_added, "_http._tcp", "local", 0}}
+      assert :ok = Zeroconf.cancel(zc, tref)
+      assert_receive {:mock_backend, {:backend_cancel, ^tid, 1}}
+
+      assert {:ok, dref} = Zeroconf.browse_domains(zc, into: self())
+      assert_receive {:mock_backend, {:handle_allocated, :browse_domains, did}}
+      assert_receive {^dref, {:domain_added, "local", 0}}
+      assert :ok = Zeroconf.cancel(zc, dref)
+      assert_receive {:mock_backend, {:backend_cancel, ^did, 1}}
+
+      assert {:ok, wref} = Zeroconf.watch_record(zc, "app.local", :txt, into: self())
+      assert_receive {:mock_backend, {:handle_allocated, :watch_record, wid, _, _, _}}
+      assert_receive {^wref, {:record_added, ^rec}}
+      assert :ok = Zeroconf.cancel(zc, wref)
+      assert_receive {:mock_backend, {:backend_cancel, ^wid, 1}}
+    end
+
+    test "recipient pid owns the subscription and cleans up when recipient exits even when caller != pid" do
+      inst = %Instance{name: "Remote", type: "_http._tcp", domain: "local", interface_index: 0}
+
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [notify: self()]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      test_pid = self()
+
+      {recipient, mon} =
+        spawn_monitor(fn ->
+          receive do
+            {ref, event} ->
+              send(test_pid, {:recipient_got, ref, event})
+
+              receive do
+                :stop -> :ok
+              end
+          end
+        end)
+
+      # Initiating caller (test_pid) differs from recipient
+      assert {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", into: recipient)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id}}
+
+      send(zc, {:mock_event, id, {:service_added, inst}})
+      assert_receive {:recipient_got, ^ref, {:service_added, ^inst}}
+
+      # Recipient exits while initiating caller stays alive -> subscription cancels automatically
+      send(recipient, :stop)
+      assert_receive {:DOWN, ^mon, :process, ^recipient, :normal}
+      assert_receive {:mock_backend, {:backend_cancel, ^id, 1}}
+
+      state = :sys.get_state(zc)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+    end
+
+    test "works cleanly from a GenServer handle_info/2 callback" do
+      inst = %Instance{name: "GS", type: "_http._tcp", domain: "local", interface_index: 0}
+
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [notify: self()]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      {:ok, gs} = TestDiscoveryReceiver.start_link(zc, self())
+      assert_receive {:subscribed, ref}
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id}}
+
+      send(zc, {:mock_event, id, {:service_added, inst}})
+      assert_receive {:received_event, ^ref, {:service_added, ^inst}}
+
+      assert :ok = GenServer.stop(gs, :normal)
+      assert_receive {:mock_backend, {:backend_cancel, ^id, 1}}
+    end
+
+    test "returns {:error, %Zeroconf.Error{}} on invalid :into or other options in message mode" do
+      {:ok, zc} = Zeroconf.start_link(backend: MockBackend, backend_opts: [notify: self()])
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      for bad_into <- [:not_a_pid, nil, "pid", 123] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:into, ^bad_into}}} =
+                 Zeroconf.browse_services(zc, "_http._tcp", into: bad_into)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:into, ^bad_into}}} =
+                 Zeroconf.browse_service_types(zc, into: bad_into)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:into, ^bad_into}}} =
+                 Zeroconf.browse_domains(zc, into: bad_into)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:into, ^bad_into}}} =
+                 Zeroconf.watch_record(zc, "app.local", :txt, into: bad_into)
+      end
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:type, ""}}} =
+               Zeroconf.browse_services(zc, "", into: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:type, :bogus}}} =
+               Zeroconf.watch_record(zc, "app.local", :bogus, into: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:type, :bad}}} =
+               Zeroconf.browse_domains(zc, type: :bad, into: self())
+
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+      refute_receive {:mock_backend, {:browse_service_types, _}}
+      refute_receive {:mock_backend, {:browse_domains, _}}
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
+    end
+
+    test "returns {:error, %Zeroconf.Error{reason: :disconnected}} without crashing when server is unregistered or stopped" do
+      missing = :"zeroconf_missing_into_#{System.unique_integer([:positive])}"
+
+      {:ok, stopped} = Zeroconf.start_link(backend: MockBackend)
+      assert :ok = GenServer.stop(stopped, :normal)
+
+      for target <- [missing, stopped] do
+        assert {:error, %Error{reason: :disconnected}} =
+                 Zeroconf.browse_services(target, "_http._tcp", into: self())
+
+        assert {:error, %Error{reason: :disconnected}} =
+                 Zeroconf.browse_service_types(target, into: self())
+
+        assert {:error, %Error{reason: :disconnected}} =
+                 Zeroconf.browse_domains(target, into: self())
+
+        assert {:error, %Error{reason: :disconnected}} =
+                 Zeroconf.watch_record(target, "app.local", :txt, into: self())
+      end
+    end
+
+    test "normalizes unstructured pending backend errors into {:error, %Zeroconf.Error{}} in message mode" do
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [
+            notify: self(),
+            pending_ops: [
+              :browse_services,
+              :browse_service_types,
+              :browse_domains,
+              :watch_record
+            ]
+          ]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      calls = [
+        {:browse_services, fn -> Zeroconf.browse_services(zc, "_http._tcp", into: self()) end},
+        {:browse_service_types, fn -> Zeroconf.browse_service_types(zc, into: self()) end},
+        {:browse_domains, fn -> Zeroconf.browse_domains(zc, into: self()) end},
+        {:watch_record, fn -> Zeroconf.watch_record(zc, "app.local", :txt, into: self()) end}
+      ]
+
+      for {op, call} <- calls do
+        task = Task.async(call)
+        assert_receive {:mock_backend, {:pending_started, ^op, token, _}}, 500
+        send(zc, {:mock_pending_reply, token, {:error, :collision}})
+
+        assert {:error, %Error{reason: :daemon_error, detail: :collision}} =
+                 Task.await(task, 1_000)
+      end
+    end
+  end
+
+  describe "migration from :owner to :into" do
+    test "rejects :owner alone and combined with :into on all four discovery functions while keeping :owner on publishing" do
+      {:ok, zc} = Zeroconf.start_link(backend: MockBackend, backend_opts: [notify: self()])
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      # :owner alone on discovery raises %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}
+      for call <- [
+            fn -> Zeroconf.browse_services(zc, "_http._tcp", owner: self()) end,
+            fn -> Zeroconf.browse_service_types(zc, owner: self()) end,
+            fn -> Zeroconf.browse_domains(zc, owner: self()) end,
+            fn -> Zeroconf.watch_record(zc, "app.local", :txt, owner: self()) end
+          ] do
+        err = assert_raise Error, call
+        assert err.reason == :invalid_option
+        assert err.detail == {:unknown_option, :owner}
+      end
+
+      # :owner combined with :into returns {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}}
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: self(), owner: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}} =
+               Zeroconf.browse_service_types(zc, into: self(), owner: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}} =
+               Zeroconf.browse_domains(zc, into: self(), owner: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}} =
+               Zeroconf.watch_record(zc, "app.local", :txt, into: self(), owner: self())
+
+      # :owner still works on publishing functions
+      owner_pid = spawn(fn -> Process.sleep(:infinity) end)
+      on_exit(fn -> Process.exit(owner_pid, :kill) end)
+
+      rec = %Record{name: "app.local", type: :txt, rdata: <<3, "k=v">>}
+
+      assert {:ok, sref, %Service{}} =
+               Zeroconf.register_service(zc,
+                 name: "Owned",
+                 type: "_http._tcp",
+                 port: 4000,
+                 owner: owner_pid
+               )
+
+      assert {:ok, aref} =
+               Zeroconf.register_alias(zc, "owned.local", {192, 168, 1, 10}, owner: owner_pid)
+
+      assert {:ok, rref} = Zeroconf.register_record(zc, rec, owner: owner_pid)
+
+      for ref <- [sref, aref, rref], do: assert(:ok = Zeroconf.cancel(zc, ref))
     end
   end
 end

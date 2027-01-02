@@ -1529,4 +1529,329 @@ defmodule Zeroconf.StreamTest do
       refute_receive {:mock_backend, {:watch_record, _, _, _}}
     end
   end
+
+  describe "continuous discovery streams" do
+    test "all four discovery streams are lazy, support re-enumeration, yield additions/removals, and continue past :all_for_now" do
+      inst1 = %Instance{name: "Alpha", type: "_http._tcp", domain: "local", interface_index: 2}
+      inst2 = %Instance{name: "Beta", type: "_http._tcp", domain: "local", interface_index: 2}
+      rec1 = %Record{name: "host.local", type: :txt, rdata: <<3, "a=1">>, ttl: 120}
+      rec2 = %Record{name: "host.local", type: :txt, rdata: <<3, "a=2">>, ttl: 120}
+
+      service_events = [
+        {:service_added, inst1},
+        :all_for_now,
+        {:service_removed, inst1},
+        {:service_added, inst2}
+      ]
+
+      type_events = [
+        {:service_type_added, "_http._tcp", "local", 0},
+        :all_for_now,
+        {:service_type_removed, "_http._tcp", "local", 0},
+        {:service_type_added, "_ssh._tcp", "local", 0}
+      ]
+
+      domain_events = [
+        {:domain_added, "local", 0},
+        :all_for_now,
+        {:domain_removed, "local", 0},
+        {:domain_added, "corp.", 0}
+      ]
+
+      record_events = [
+        {:record_added, rec1},
+        :all_for_now,
+        {:record_removed, rec1},
+        {:record_added, rec2}
+      ]
+
+      server =
+        start_server(
+          browse_services_events: service_events,
+          browse_service_types_events: type_events,
+          browse_domains_events: domain_events,
+          watch_record_events: record_events
+        )
+
+      s_services =
+        ZStream.browse_services(server, "_http._tcp", domain: "local", interface_index: 2)
+
+      s_types = ZStream.browse_service_types(server, domain: "local")
+      s_domains = ZStream.browse_domains(server, type: :register)
+      s_records = ZStream.watch_record(server, "host.local", :txt, class: :in)
+
+      # Lazy: zero backend calls before enumeration
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+      refute_receive {:mock_backend, {:browse_service_types, _}}
+      refute_receive {:mock_backend, {:browse_domains, _}}
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
+
+      # Each stream yields payloads (not {ref, event}) across :all_for_now and cancels on halt
+      assert ^service_events = Enum.take(s_services, 4)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id1}}
+      assert_receive {:mock_backend, {:backend_cancel, ^id1, 1}}
+
+      # Re-enumerating opens a fresh independent subscription
+      assert ^service_events = Enum.take(s_services, 4)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id2}}
+      assert id2 != id1
+      assert_receive {:mock_backend, {:backend_cancel, ^id2, 1}}
+
+      assert ^type_events = Enum.take(s_types, 4)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_service_types, tid1}}
+      assert_receive {:mock_backend, {:backend_cancel, ^tid1, 1}}
+
+      assert ^type_events = Enum.take(s_types, 4)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_service_types, tid2}}
+      assert tid2 != tid1
+      assert_receive {:mock_backend, {:backend_cancel, ^tid2, 1}}
+
+      assert ^domain_events = Enum.take(s_domains, 4)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_domains, did1}}
+      assert_receive {:mock_backend, {:backend_cancel, ^did1, 1}}
+
+      assert ^domain_events = Enum.take(s_domains, 4)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_domains, did2}}
+      assert did2 != did1
+      assert_receive {:mock_backend, {:backend_cancel, ^did2, 1}}
+
+      assert ^record_events = Enum.take(s_records, 4)
+      assert_receive {:mock_backend, {:handle_allocated, :watch_record, rid1, _, _, _}}
+      assert_receive {:mock_backend, {:backend_cancel, ^rid1, 1}}
+
+      assert ^record_events = Enum.take(s_records, 4)
+      assert_receive {:mock_backend, {:handle_allocated, :watch_record, rid2, _, _, _}}
+      assert rid2 != rid1
+      assert_receive {:mock_backend, {:backend_cancel, ^rid2, 1}}
+
+      assert_clean_server!(server)
+      refute_event()
+    end
+
+    test "cancels cleanly on consumer exception and enumerator crash for continuous discovery streams" do
+      inst1 = %Instance{name: "Boom", type: "_http._tcp", domain: "local", interface_index: 0}
+      inst2 = %Instance{name: "After", type: "_http._tcp", domain: "local", interface_index: 0}
+
+      server =
+        start_server(browse_services_events: [{:service_added, inst1}, {:service_added, inst2}])
+
+      # 1. Consumer exception triggers after_fun cleanup and leaves mailbox clean
+      task =
+        run_clean_enumerator(fn ->
+          assert_raise RuntimeError, "consumer boom", fn ->
+            ZStream.browse_services(server, "_http._tcp")
+            |> Enum.each(fn {:service_added, ^inst1} ->
+              raise "consumer boom"
+            end)
+          end
+
+          :ok
+        end)
+
+      assert :ok == Task.await(task, 1_000)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id1}}
+      assert_receive {:mock_backend, {:backend_cancel, ^id1, 1}}
+      assert_clean_server!(server)
+
+      # 2. Hard enumerator exit releases backend handle via relay monitor
+      silent_server = start_server()
+
+      {enum_pid, enum_mon} =
+        spawn_monitor(fn ->
+          ZStream.browse_services(silent_server, "_http._tcp")
+          |> Enum.to_list()
+        end)
+
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id2}}, 500
+      Process.exit(enum_pid, :kill)
+      assert_receive {:DOWN, ^enum_mon, :process, ^enum_pid, :killed}, 500
+      assert_receive {:mock_backend, {:backend_cancel, ^id2, 1}}, 500
+      assert_clean_server!(silent_server)
+    end
+
+    test "continuous discovery streams isolate unrelated Task replies and active subscription messages" do
+      inst1 = %Instance{name: "One", type: "_http._tcp", domain: "local", interface_index: 0}
+      inst2 = %Instance{name: "Two", type: "_http._tcp", domain: "local", interface_index: 0}
+
+      other_inst = %Instance{
+        name: "Other",
+        type: "_ssh._tcp",
+        domain: "local",
+        interface_index: 0
+      }
+
+      server =
+        start_server(browse_services_events: [{:service_added, inst1}, {:service_added, inst2}])
+
+      task =
+        Task.async(fn ->
+          {:ok, other_ref} = Server.browse_domains(server)
+          task_ref = make_ref()
+          send(self(), {task_ref, :task_reply})
+          send(self(), {other_ref, {:service_added, other_inst}})
+
+          got = ZStream.browse_services(server, "_http._tcp") |> Enum.take(1)
+
+          assert_receive {^task_ref, :task_reply}, 100
+          assert_receive {^other_ref, {:service_added, ^other_inst}}, 100
+          assert :ok = Server.cancel(server, other_ref)
+          assert {:messages, []} = Process.info(self(), :messages)
+          got
+        end)
+
+      assert [{:service_added, ^inst1}] = Task.await(task, 1_000)
+      assert_clean_server!(server)
+    end
+
+    test "raises %Zeroconf.Error{} on startup failure for all four continuous discovery streams" do
+      err = Error.new(:daemon_error, :browse_failed)
+
+      server =
+        start_server(
+          browse_services_error: err,
+          browse_service_types_error: err,
+          browse_domains_error: err,
+          watch_record_error: err
+        )
+
+      streams = [
+        ZStream.browse_services(server, "_http._tcp"),
+        ZStream.browse_service_types(server),
+        ZStream.browse_domains(server),
+        ZStream.watch_record(server, "host.local", :txt)
+      ]
+
+      # Construction does not fail until enumeration begins
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+      refute_receive {:mock_backend, {:browse_service_types, _}}
+      refute_receive {:mock_backend, {:browse_domains, _}}
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
+
+      for stream <- streams do
+        task =
+          run_clean_enumerator(fn ->
+            assert_raise Error, fn -> Enum.to_list(stream) end
+          end)
+
+        raised = Task.await(task, 1_000)
+        assert raised == err
+      end
+
+      assert_clean_server!(server)
+
+      # Unregistered server name raises %Error{reason: :disconnected, detail: :noproc}
+      missing = :"zeroconf_discovery_missing_#{System.unique_integer([:positive])}"
+
+      raised =
+        assert_raise Error, fn ->
+          ZStream.browse_services(missing, "_http._tcp") |> Enum.to_list()
+        end
+
+      assert raised.reason == :disconnected
+      assert raised.detail == :noproc
+    end
+
+    test "raises %Zeroconf.Error{} on runtime operational error events and cleans up" do
+      inst = %Instance{name: "BeforeErr", type: "_http._tcp", domain: "local", interface_index: 0}
+      err = Error.new(:daemon_error, :dbus_dropped)
+
+      # Non-terminal error event raises and cancels handle
+      server1 =
+        start_server(browse_services_events: [{:service_added, inst}, {:error, err}])
+
+      seen = :ets.new(:seen_events, [:public, :bag])
+
+      task1 =
+        run_clean_enumerator(fn ->
+          assert_raise Error, fn ->
+            ZStream.browse_services(server1, "_http._tcp")
+            |> Enum.each(fn event -> :ets.insert(seen, {event}) end)
+          end
+        end)
+
+      assert Task.await(task1, 1_000) == err
+      assert [{:service_added, ^inst}] = :ets.tab2list(seen) |> Enum.map(&elem(&1, 0))
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 500
+      assert_clean_server!(server1)
+
+      # Terminal error event raises without double-cancelling
+      server2 =
+        start_server(watch_record_events: [{:terminal, {:error, err}}])
+
+      task2 =
+        run_clean_enumerator(fn ->
+          assert_raise Error, fn ->
+            ZStream.watch_record(server2, "host.local", :txt) |> Enum.to_list()
+          end
+        end)
+
+      assert Task.await(task2, 1_000) == err
+      refute_receive {:mock_backend, {:backend_cancel, _, _}}, 50
+      assert_clean_server!(server2)
+    end
+
+    @tag :capture_log
+    test "raises %Zeroconf.Error{reason: :disconnected} on server exit after delivering pre-disconnect events" do
+      Process.flag(:trap_exit, true)
+      inst = %Instance{name: "LastOne", type: "_http._tcp", domain: "local", interface_index: 0}
+      disconnect_err = Error.new(:disconnected, :eof)
+
+      server = start_server()
+      test_pid = self()
+
+      task =
+        run_clean_enumerator(fn ->
+          assert_raise Error, fn ->
+            ZStream.browse_services(server, "_http._tcp")
+            |> Enum.each(fn event -> send(test_pid, {:yielded, event}) end)
+          end
+        end)
+
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id}}, 500
+
+      send(
+        server,
+        {:mock_stop, {:shutdown, disconnect_err}, [{:event, id, {:service_added, inst}}]}
+      )
+
+      raised = Task.await(task, 1_000)
+      assert raised.reason == :disconnected
+      assert raised.detail == {:shutdown, disconnect_err}
+      assert_receive {:yielded, {:service_added, ^inst}}, 500
+      assert_receive {:EXIT, ^server, {:shutdown, ^disconnect_err}}
+    end
+
+    test "validates options eagerly on continuous discovery streams without calling backend" do
+      server = start_server()
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.browse_services(server, "")
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.browse_services(server, "_http._tcp", owner: self())
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.browse_services(server, "_http._tcp", into: self())
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.browse_service_types(server, domain: 123)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.browse_domains(server, type: :invalid)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.watch_record(server, "host.local", :bogus)
+      end
+
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+      refute_receive {:mock_backend, {:browse_service_types, _}}
+      refute_receive {:mock_backend, {:browse_domains, _}}
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
+    end
+  end
 end

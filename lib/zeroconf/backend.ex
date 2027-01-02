@@ -109,14 +109,17 @@ defmodule Zeroconf.Backend do
       that leaves the underlying registration handle alive).
     * `{:terminal_event, handle, event}` — final event for a handle that the
       backend or daemon has permanently retired (for example a late name
-      collision or a failed browse/watch). `Zeroconf.Server` delivers
-      `{ref, event}` at most once to the owner, removes `ref` from
-      `Zeroconf.Machine.Registry`, demonitors the owner when its last handle
-      retires (keeping the monitor while other handles remain live), and drops
-      any subsequent `{:event, handle, _}` or `{:terminal_event, handle, _}`
-      for that retired handle. Because the backend has already freed `handle`,
-      `Zeroconf.Server` does **not** invoke `c:cancel/2` on terminal retirement
-      or on a subsequent `Zeroconf.cancel/2` (which returns `{:error, :not_found}`).
+      collision or a failed browse/watch). `event` must be a terminal payload
+      (`{:error, %Zeroconf.Error{}}` or `:done`) so continuous discovery
+      streams always observe handle retirement and never wait indefinitely
+      after a retired handle. `Zeroconf.Server` delivers `{ref, event}` at
+      most once to the owner, removes `ref` from `Zeroconf.Machine.Registry`,
+      demonitors the owner when its last handle retires (keeping the monitor
+      while other handles remain live), and drops any subsequent
+      `{:event, handle, _}` or `{:terminal_event, handle, _}` for that retired
+      handle. Because the backend has already freed `handle`, `Zeroconf.Server`
+      does **not** invoke `c:cancel/2` on terminal retirement or on a
+      subsequent `Zeroconf.cancel/2` (which returns `{:error, :not_found}`).
     * `{:pending_reply, token, result}` — completion of an in-flight
       asynchronous request started with `{:pending, token, state}`.
     * `{:pending_retired, token}` — notification that a previously cancelled
@@ -124,7 +127,7 @@ defmodule Zeroconf.Backend do
   """
   @type backend_event ::
           {:event, handle(), event()}
-          | {:terminal_event, handle(), event()}
+          | {:terminal_event, handle(), {:error, Error.t()} | :done}
           | {:pending_reply, token(), pending_result()}
           | {:pending_retired, token()}
 

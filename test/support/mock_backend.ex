@@ -136,26 +136,57 @@ defmodule Zeroconf.Test.MockBackend do
     if pending_op?(state, :browse_services) do
       start_pending(state, :browse_services, {type, opts})
     else
-      {id, next_state} = alloc_handle(state)
-      notify(next_state, {:handle_allocated, :browse_services, id})
-      {:ok, id, next_state}
+      case Keyword.get(state.opts, :browse_services_error) do
+        nil ->
+          {id, next_state} = alloc_handle(state)
+          notify(next_state, {:handle_allocated, :browse_services, id})
+          maybe_schedule_script(state, :browse_services_events, id)
+          {:ok, id, next_state}
+
+        err ->
+          {:error, err, state}
+      end
     end
   end
 
   @impl Zeroconf.Backend
   def browse_service_types(opts, state) do
     notify(state, {:browse_service_types, opts})
-    {id, next_state} = alloc_handle(state)
-    notify(next_state, {:handle_allocated, :browse_service_types, id})
-    {:ok, id, next_state}
+
+    if pending_op?(state, :browse_service_types) do
+      start_pending(state, :browse_service_types, opts)
+    else
+      case Keyword.get(state.opts, :browse_service_types_error) do
+        nil ->
+          {id, next_state} = alloc_handle(state)
+          notify(next_state, {:handle_allocated, :browse_service_types, id})
+          maybe_schedule_script(state, :browse_service_types_events, id)
+          {:ok, id, next_state}
+
+        err ->
+          {:error, err, state}
+      end
+    end
   end
 
   @impl Zeroconf.Backend
   def browse_domains(opts, state) do
     notify(state, {:browse_domains, opts})
-    {id, next_state} = alloc_handle(state)
-    notify(next_state, {:handle_allocated, :browse_domains, id})
-    {:ok, id, next_state}
+
+    if pending_op?(state, :browse_domains) do
+      start_pending(state, :browse_domains, opts)
+    else
+      case Keyword.get(state.opts, :browse_domains_error) do
+        nil ->
+          {id, next_state} = alloc_handle(state)
+          notify(next_state, {:handle_allocated, :browse_domains, id})
+          maybe_schedule_script(state, :browse_domains_events, id)
+          {:ok, id, next_state}
+
+        err ->
+          {:error, err, state}
+      end
+    end
   end
 
   @impl Zeroconf.Backend
