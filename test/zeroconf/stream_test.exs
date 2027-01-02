@@ -1531,7 +1531,7 @@ defmodule Zeroconf.StreamTest do
   end
 
   describe "continuous discovery streams" do
-    test "all four discovery streams are lazy, support re-enumeration, yield additions/removals, and continue past :all_for_now" do
+    test "all four discovery streams are lazy, support re-enumeration, yield additions/removals, and exclude :all_for_now and :done" do
       inst1 = %Instance{name: "Alpha", type: "_http._tcp", domain: "local", interface_index: 2}
       inst2 = %Instance{name: "Beta", type: "_http._tcp", domain: "local", interface_index: 2}
       rec1 = %Record{name: "host.local", type: :txt, rdata: <<3, "a=1">>, ttl: 120}
@@ -1540,6 +1540,14 @@ defmodule Zeroconf.StreamTest do
       service_events = [
         {:service_added, inst1},
         :all_for_now,
+        :done,
+        {:service_removed, inst1},
+        :all_for_now,
+        {:service_added, inst2}
+      ]
+
+      expected_service_events = [
+        {:service_added, inst1},
         {:service_removed, inst1},
         {:service_added, inst2}
       ]
@@ -1547,6 +1555,13 @@ defmodule Zeroconf.StreamTest do
       type_events = [
         {:service_type_added, "_http._tcp", "local", 0},
         :all_for_now,
+        :done,
+        {:service_type_removed, "_http._tcp", "local", 0},
+        {:service_type_added, "_ssh._tcp", "local", 0}
+      ]
+
+      expected_type_events = [
+        {:service_type_added, "_http._tcp", "local", 0},
         {:service_type_removed, "_http._tcp", "local", 0},
         {:service_type_added, "_ssh._tcp", "local", 0}
       ]
@@ -1554,6 +1569,13 @@ defmodule Zeroconf.StreamTest do
       domain_events = [
         {:domain_added, "local", 0},
         :all_for_now,
+        :done,
+        {:domain_removed, "local", 0},
+        {:domain_added, "corp.", 0}
+      ]
+
+      expected_domain_events = [
+        {:domain_added, "local", 0},
         {:domain_removed, "local", 0},
         {:domain_added, "corp.", 0}
       ]
@@ -1561,6 +1583,13 @@ defmodule Zeroconf.StreamTest do
       record_events = [
         {:record_added, rec1},
         :all_for_now,
+        :done,
+        {:record_removed, rec1},
+        {:record_added, rec2}
+      ]
+
+      expected_record_events = [
+        {:record_added, rec1},
         {:record_removed, rec1},
         {:record_added, rec2}
       ]
@@ -1586,40 +1615,40 @@ defmodule Zeroconf.StreamTest do
       refute_receive {:mock_backend, {:browse_domains, _}}
       refute_receive {:mock_backend, {:watch_record, _, _, _}}
 
-      # Each stream yields payloads (not {ref, event}) across :all_for_now and cancels on halt
-      assert ^service_events = Enum.take(s_services, 4)
+      # Each stream yields payloads (excluding :all_for_now and :done) and cancels on halt
+      assert ^expected_service_events = Enum.take(s_services, 3)
       assert_receive {:mock_backend, {:handle_allocated, :browse_services, id1}}
       assert_receive {:mock_backend, {:backend_cancel, ^id1, 1}}
 
       # Re-enumerating opens a fresh independent subscription
-      assert ^service_events = Enum.take(s_services, 4)
+      assert ^expected_service_events = Enum.take(s_services, 3)
       assert_receive {:mock_backend, {:handle_allocated, :browse_services, id2}}
       assert id2 != id1
       assert_receive {:mock_backend, {:backend_cancel, ^id2, 1}}
 
-      assert ^type_events = Enum.take(s_types, 4)
+      assert ^expected_type_events = Enum.take(s_types, 3)
       assert_receive {:mock_backend, {:handle_allocated, :browse_service_types, tid1}}
       assert_receive {:mock_backend, {:backend_cancel, ^tid1, 1}}
 
-      assert ^type_events = Enum.take(s_types, 4)
+      assert ^expected_type_events = Enum.take(s_types, 3)
       assert_receive {:mock_backend, {:handle_allocated, :browse_service_types, tid2}}
       assert tid2 != tid1
       assert_receive {:mock_backend, {:backend_cancel, ^tid2, 1}}
 
-      assert ^domain_events = Enum.take(s_domains, 4)
+      assert ^expected_domain_events = Enum.take(s_domains, 3)
       assert_receive {:mock_backend, {:handle_allocated, :browse_domains, did1}}
       assert_receive {:mock_backend, {:backend_cancel, ^did1, 1}}
 
-      assert ^domain_events = Enum.take(s_domains, 4)
+      assert ^expected_domain_events = Enum.take(s_domains, 3)
       assert_receive {:mock_backend, {:handle_allocated, :browse_domains, did2}}
       assert did2 != did1
       assert_receive {:mock_backend, {:backend_cancel, ^did2, 1}}
 
-      assert ^record_events = Enum.take(s_records, 4)
+      assert ^expected_record_events = Enum.take(s_records, 3)
       assert_receive {:mock_backend, {:handle_allocated, :watch_record, rid1, _, _, _}}
       assert_receive {:mock_backend, {:backend_cancel, ^rid1, 1}}
 
-      assert ^record_events = Enum.take(s_records, 4)
+      assert ^expected_record_events = Enum.take(s_records, 3)
       assert_receive {:mock_backend, {:handle_allocated, :watch_record, rid2, _, _, _}}
       assert rid2 != rid1
       assert_receive {:mock_backend, {:backend_cancel, ^rid2, 1}}
@@ -1848,10 +1877,291 @@ defmodule Zeroconf.StreamTest do
         ZStream.watch_record(server, "host.local", :bogus)
       end
 
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.browse_services(server, "_http._tcp", timeout: -1)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.browse_service_types(server, timeout: 0x1_0000_0000)
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.browse_domains(server, timeout: "50")
+      end
+
+      assert_raise Error, ~r/invalid option/, fn ->
+        ZStream.watch_record(server, "host.local", :txt, timeout: 10, timeout: 20)
+      end
+
       refute_receive {:mock_backend, {:browse_services, _, _}}
       refute_receive {:mock_backend, {:browse_service_types, _}}
       refute_receive {:mock_backend, {:browse_domains, _}}
       refute_receive {:mock_backend, {:watch_record, _, _, _}}
+    end
+
+    test "supports timeout: 0, finite timeout, and timeout: :infinity across all four continuous discovery streams" do
+      inst1 = %Instance{name: "Alpha", type: "_http._tcp", domain: "local", interface_index: 0}
+      inst2 = %Instance{name: "Late", type: "_http._tcp", domain: "local", interface_index: 0}
+      rec1 = %Record{name: "host.local", type: :txt, rdata: <<3, "a=1">>}
+      rec2 = %Record{name: "host.local", type: :txt, rdata: <<3, "a=2">>}
+
+      # 1. timeout: 0 halts immediately with [] without opening a backend watch
+      zero_server =
+        start_server(
+          browse_services_events: [{:service_added, inst1}],
+          browse_service_types_events: [{:service_type_added, "_http._tcp", "local", 0}],
+          browse_domains_events: [{:domain_added, "local", 0}],
+          watch_record_events: [{:record_added, rec1}]
+        )
+
+      assert [] ==
+               ZStream.browse_services(zero_server, "_http._tcp", timeout: 0) |> Enum.to_list()
+
+      assert [] == ZStream.browse_service_types(zero_server, timeout: 0) |> Enum.to_list()
+      assert [] == ZStream.browse_domains(zero_server, timeout: 0) |> Enum.to_list()
+
+      assert [] ==
+               ZStream.watch_record(zero_server, "host.local", :txt, timeout: 0) |> Enum.to_list()
+
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+      refute_receive {:mock_backend, {:browse_service_types, _}}
+      refute_receive {:mock_backend, {:browse_domains, _}}
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
+      assert_clean_server!(zero_server)
+
+      # 2. Silent watches with finite timeout expire normally with [] (never yielding :timeout)
+      silent = start_server()
+
+      for stream <- [
+            ZStream.browse_services(silent, "_http._tcp", timeout: 25),
+            ZStream.browse_service_types(silent, timeout: 25),
+            ZStream.browse_domains(silent, timeout: 25),
+            ZStream.watch_record(silent, "host.local", :txt, timeout: 25)
+          ] do
+        task = run_clean_enumerator(fn -> Enum.to_list(stream) end)
+        assert [] == Task.await(task, 500)
+      end
+
+      assert_clean_server!(silent)
+
+      # 3. Finite timeout yields in-window events across :all_for_now/:done and excludes post-deadline events
+      finite_server =
+        start_server(
+          browse_services_events: [
+            {:service_added, inst1},
+            :all_for_now,
+            :done,
+            {:delay, 250, {:service_added, inst2}}
+          ],
+          browse_service_types_events: [
+            {:service_type_added, "_http._tcp", "local", 0},
+            :all_for_now,
+            {:delay, 250, {:service_type_added, "_ssh._tcp", "local", 0}}
+          ],
+          browse_domains_events: [
+            {:domain_added, "local", 0},
+            :done,
+            {:delay, 250, {:domain_added, "corp.", 0}}
+          ],
+          watch_record_events: [
+            {:record_added, rec1},
+            :all_for_now,
+            :done,
+            {:delay, 250, {:record_added, rec2}}
+          ]
+        )
+
+      assert [{:service_added, ^inst1}] =
+               ZStream.browse_services(finite_server, "_http._tcp", timeout: 80) |> Enum.to_list()
+
+      assert [{:service_type_added, "_http._tcp", "local", 0}] =
+               ZStream.browse_service_types(finite_server, timeout: 80) |> Enum.to_list()
+
+      assert [{:domain_added, "local", 0}] =
+               ZStream.browse_domains(finite_server, timeout: 80) |> Enum.to_list()
+
+      assert [{:record_added, ^rec1}] =
+               ZStream.watch_record(finite_server, "host.local", :txt, timeout: 80)
+               |> Enum.to_list()
+
+      assert_clean_server!(finite_server)
+
+      # 4. Explicit timeout: :infinity stays open across pauses until consumer halts
+      inf_server =
+        start_server(
+          browse_services_events: [
+            {:service_added, inst1},
+            {:delay, 40, {:service_added, inst2}}
+          ]
+        )
+
+      assert [{:service_added, ^inst1}, {:service_added, ^inst2}] =
+               ZStream.browse_services(inf_server, "_http._tcp", timeout: :infinity)
+               |> Enum.take(2)
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 200
+      assert_clean_server!(inf_server)
+    end
+
+    test "finite continuous discovery streams bound busy floods, paused consumers, and stalled setup" do
+      inst1 = %Instance{name: "One", type: "_http._tcp", domain: "local", interface_index: 0}
+      inst2 = %Instance{name: "Two", type: "_http._tcp", domain: "local", interface_index: 0}
+
+      # 1. Busy flood cannot reset or extend the deadline
+      flood_server = start_server()
+      t0 = System.monotonic_time(:millisecond)
+
+      flood_task =
+        run_clean_enumerator(fn ->
+          ZStream.browse_services(flood_server, "_http._tcp", timeout: 100) |> Enum.to_list()
+        end)
+
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, flood_id}}, 500
+
+      feeder =
+        start_continuous_feeder(flood_server, flood_id, fn n ->
+          {:service_added, %Instance{name: "Svc-#{n}", type: "_http._tcp"}}
+        end)
+
+      flood_results = Task.await(flood_task, 1_000)
+      elapsed = System.monotonic_time(:millisecond) - t0
+      Process.unlink(feeder)
+      Process.exit(feeder, :kill)
+
+      assert elapsed < 450
+      assert flood_results != []
+      refute Enum.any?(flood_results, &(&1 in [:timeout, :all_for_now, :done]))
+      assert_receive {:mock_backend, {:backend_cancel, ^flood_id, 1}}, 500
+      assert_clean_server!(flood_server)
+
+      # 2. Paused/slow consumer releases backend watch promptly at deadline and discards buffered late events
+      slow_server =
+        start_server(
+          browse_services_events: [
+            {:service_added, inst1},
+            {:service_added, inst2}
+          ]
+        )
+
+      t1 = System.monotonic_time(:millisecond)
+
+      slow_task =
+        run_clean_enumerator(fn ->
+          ZStream.browse_services(slow_server, "_http._tcp", timeout: 70)
+          |> Enum.map(fn event ->
+            Process.sleep(200)
+            event
+          end)
+        end)
+
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}, 220
+      assert System.monotonic_time(:millisecond) - t1 < 220
+      assert [{:service_added, ^inst1}] = Task.await(slow_task, 1_000)
+      assert_clean_server!(slow_server)
+
+      # 3. Stalled async setup exceeding finite timeout ends cleanly with [] without raising
+      pending_server = start_server(pending_ops: [:browse_services])
+      t2 = System.monotonic_time(:millisecond)
+
+      assert [] ==
+               ZStream.browse_services(pending_server, "_http._tcp", timeout: 40)
+               |> Enum.to_list()
+
+      assert System.monotonic_time(:millisecond) - t2 < 400
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok, _}}, 200
+      assert_receive {:mock_backend, {:backend_cancel_pending, ^tok, 1}}, 200
+      assert_clean_server!(pending_server)
+
+      # 4. Suspended server during finite setup returns [] promptly without leaking
+      susp_server = start_server(browse_services_events: [{:service_added, inst1}])
+      :sys.suspend(susp_server)
+      t3 = System.monotonic_time(:millisecond)
+
+      assert [] ==
+               ZStream.browse_services(susp_server, "_suspended._tcp", timeout: 25)
+               |> Enum.to_list()
+
+      assert System.monotonic_time(:millisecond) - t3 < 200
+      :sys.resume(susp_server)
+      assert_clean_server!(susp_server)
+      refute_receive {:mock_backend, {:browse_services, "_suspended._tcp", _}}, 30
+    end
+
+    defmodule SlowVia do
+      def whereis_name({:latch, notify_pid}) do
+        send(notify_pid, {:via_lookup_pid, self()})
+
+        receive do
+          :never_released -> :undefined
+        end
+      end
+
+      def whereis_name({pid, delay_ms}) do
+        Process.sleep(delay_ms)
+        pid
+      end
+    end
+
+    test "slow or indefinitely blocked :via server lookup exceeding stream timeout halts cleanly without opening a backend watch" do
+      server = start_server()
+
+      assert [] ==
+               ZStream.browse_services({:via, SlowVia, {server, 80}}, "_via._tcp", timeout: 30)
+               |> Enum.to_list()
+
+      refute_receive {:mock_backend, {:browse_services, "_via._tcp", _}}, 30
+
+      # Indefinitely blocked :via lookup (waiting on an unreleased latch) halts promptly at timeout
+      t0 = System.monotonic_time(:millisecond)
+
+      assert [] ==
+               ZStream.browse_services({:via, SlowVia, {:latch, self()}}, "_latch._tcp",
+                 timeout: 40
+               )
+               |> Enum.to_list()
+
+      elapsed = System.monotonic_time(:millisecond) - t0
+      assert elapsed < 200
+      assert_receive {:via_lookup_pid, lookup_pid}, 100
+      refute Process.alive?(lookup_pid)
+      refute_receive {:mock_backend, {:browse_services, "_latch._tcp", _}}, 30
+      assert_clean_server!(server)
+    end
+
+    test "killing enumerator during a blocked :via lookup terminates the lookup worker promptly" do
+      test_pid = self()
+
+      {enum_pid, enum_mon} =
+        spawn_monitor(fn ->
+          ZStream.browse_services({:via, SlowVia, {:latch, test_pid}}, "_kill-stream._tcp",
+            timeout: 5_000
+          )
+          |> Enum.to_list()
+        end)
+
+      assert_receive {:via_lookup_pid, lookup_pid}, 500
+      lookup_mon = Process.monitor(lookup_pid)
+
+      Process.exit(enum_pid, :kill)
+      assert_receive {:DOWN, ^enum_mon, :process, ^enum_pid, :killed}, 500
+      assert_receive {:DOWN, ^lookup_mon, :process, ^lookup_pid, :killed}, 500
+      refute Process.alive?(lookup_pid)
+    end
+
+    test "premature backend :timeout error before stream deadline raises %Zeroconf.Error{}" do
+      premature_err = Error.new(:timeout, :daemon_busy)
+      server = start_server(browse_services_error: premature_err)
+
+      t0 = System.monotonic_time(:millisecond)
+
+      raised =
+        assert_raise Error, fn ->
+          ZStream.browse_services(server, "_http._tcp", timeout: 3_000) |> Enum.to_list()
+        end
+
+      assert System.monotonic_time(:millisecond) - t0 < 500
+      assert raised == premature_err
+      assert_clean_server!(server)
     end
   end
 end

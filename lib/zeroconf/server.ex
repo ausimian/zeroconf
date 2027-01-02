@@ -43,9 +43,17 @@ defmodule Zeroconf.Server do
           | {:relative, non_neg_integer()}
           | {:monotonic, integer(), boolean()}
 
+  @type handle_spec :: {boolean(), :infinity | integer()}
+
+  @type handle_meta :: %{
+          suppress_batch_markers?: boolean(),
+          deadline: :infinity | integer(),
+          timer_ref: reference() | nil
+        }
+
   @type pending_kind ::
           {:register_service, pid()}
-          | {:tracked_handle, pid()}
+          | {:tracked_handle, pid(), handle_spec()}
           | {:value, :resolve_service | :resolve_address}
           | :ok
 
@@ -73,6 +81,7 @@ defmodule Zeroconf.Server do
           backend: module(),
           backend_state: Backend.state(),
           registry: Registry.t(),
+          handle_meta: %{optional(reference()) => handle_meta()},
           pending: %{optional(Backend.token()) => pending_entry()},
           pending_monitors: %{optional(reference()) => Backend.token()},
           pending_order: [Backend.token()],
@@ -85,6 +94,7 @@ defmodule Zeroconf.Server do
     :backend,
     :backend_state,
     registry: %Registry{},
+    handle_meta: %{},
     pending: %{},
     pending_monitors: %{},
     pending_order: [],
@@ -202,33 +212,97 @@ defmodule Zeroconf.Server do
 
   @doc """
   Starts browsing DNS-SD services of `type`.
+
+  Internal daemon batch markers (`:all_for_now`, `:done`) are suppressed.
+  When a finite `:timeout` is given in `opts`, one monotonic deadline covers
+  both setup and the active subscription lifetime, retiring the handle with
+  `{ref, :timeout}` on expiry.
   """
   @spec browse_services(GenServer.server(), String.t(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, Error.t()}
   def browse_services(server, type, opts \\ [], call_timeout \\ @default_call_timeout) do
-    call_with_pending_timeout(server, {:browse_services, type, opts}, call_timeout)
+    with :ok <- Options.validate_non_empty_binary(type, :type),
+         {:ok, _owner, parsed_opts} <- Options.parse_browse_services_opts(opts, self()) do
+      timeout = get_opt(parsed_opts, :timeout, :infinity)
+      call_discovery(server, {:browse_services, type, opts}, timeout, call_timeout)
+    end
+  end
+
+  @doc false
+  @spec browse_services_until(
+          GenServer.server(),
+          String.t(),
+          keyword(),
+          deadline(),
+          reference() | nil
+        ) :: {:ok, reference()} | {:error, Error.t()}
+  def browse_services_until(server, type, opts, deadline, call_token \\ nil) do
+    call_with_tight_deadline(server, {:browse_services, type, opts}, deadline, call_token)
   end
 
   @doc """
   Starts browsing DNS-SD service types.
+
+  Internal daemon batch markers (`:all_for_now`, `:done`) are suppressed.
+  When a finite `:timeout` is given in `opts`, one monotonic deadline covers
+  both setup and the active subscription lifetime, retiring the handle with
+  `{ref, :timeout}` on expiry.
   """
   @spec browse_service_types(GenServer.server(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, Error.t()}
   def browse_service_types(server, opts \\ [], call_timeout \\ @default_call_timeout) do
-    call_with_pending_timeout(server, {:browse_service_types, opts}, call_timeout)
+    with {:ok, _owner, parsed_opts} <- Options.parse_browse_service_types_opts(opts, self()) do
+      timeout = get_opt(parsed_opts, :timeout, :infinity)
+      call_discovery(server, {:browse_service_types, opts}, timeout, call_timeout)
+    end
+  end
+
+  @doc false
+  @spec browse_service_types_until(
+          GenServer.server(),
+          keyword(),
+          deadline(),
+          reference() | nil
+        ) :: {:ok, reference()} | {:error, Error.t()}
+  def browse_service_types_until(server, opts, deadline, call_token \\ nil) do
+    call_with_tight_deadline(server, {:browse_service_types, opts}, deadline, call_token)
   end
 
   @doc """
   Starts browsing advertised domains.
+
+  Internal daemon batch markers (`:all_for_now`, `:done`) are suppressed.
+  When a finite `:timeout` is given in `opts`, one monotonic deadline covers
+  both setup and the active subscription lifetime, retiring the handle with
+  `{ref, :timeout}` on expiry.
   """
   @spec browse_domains(GenServer.server(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, Error.t()}
   def browse_domains(server, opts \\ [], call_timeout \\ @default_call_timeout) do
-    call_with_pending_timeout(server, {:browse_domains, opts}, call_timeout)
+    with {:ok, _owner, parsed_opts} <- Options.parse_browse_domains_opts(opts, self()) do
+      timeout = get_opt(parsed_opts, :timeout, :infinity)
+      call_discovery(server, {:browse_domains, opts}, timeout, call_timeout)
+    end
+  end
+
+  @doc false
+  @spec browse_domains_until(
+          GenServer.server(),
+          keyword(),
+          deadline(),
+          reference() | nil
+        ) :: {:ok, reference()} | {:error, Error.t()}
+  def browse_domains_until(server, opts, deadline, call_token \\ nil) do
+    call_with_tight_deadline(server, {:browse_domains, opts}, deadline, call_token)
   end
 
   @doc """
   Starts watching DNS records matching `name` and `rr_type`.
+
+  Internal daemon batch markers (`:all_for_now`, `:done`) are suppressed.
+  When a finite `:timeout` is given in `opts`, one monotonic deadline covers
+  both setup and the active subscription lifetime, retiring the handle with
+  `{ref, :timeout}` on expiry.
   """
   @spec watch_record(GenServer.server(), String.t(), Record.rr_type(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, Error.t()}
@@ -239,7 +313,25 @@ defmodule Zeroconf.Server do
         opts \\ [],
         call_timeout \\ @default_call_timeout
       ) do
-    call_with_pending_timeout(server, {:watch_record, name, rr_type, opts}, call_timeout)
+    with :ok <- Options.validate_non_empty_binary(name, :name),
+         :ok <- Options.validate_rr_type(rr_type),
+         {:ok, _owner, parsed_opts} <- Options.parse_watch_record_opts(opts, self()) do
+      timeout = get_opt(parsed_opts, :timeout, :infinity)
+      call_discovery(server, {:watch_record, name, rr_type, opts}, timeout, call_timeout)
+    end
+  end
+
+  @doc false
+  @spec watch_record_stream_until(
+          GenServer.server(),
+          String.t(),
+          Record.rr_type(),
+          keyword(),
+          deadline(),
+          reference() | nil
+        ) :: {:ok, reference()} | {:error, Error.t()}
+  def watch_record_stream_until(server, name, rr_type, opts, deadline, call_token \\ nil) do
+    call_with_tight_deadline(server, {:watch_record, name, rr_type, opts}, deadline, call_token)
   end
 
   @doc false
@@ -252,7 +344,12 @@ defmodule Zeroconf.Server do
           reference() | nil
         ) :: {:ok, reference()} | {:error, Error.t()}
   def watch_record_until(server, name, rr_type, opts, deadline, call_token \\ nil) do
-    call_with_tight_deadline(server, {:watch_record, name, rr_type, opts}, deadline, call_token)
+    call_with_tight_deadline(
+      server,
+      {:query_watch_record, name, rr_type, opts},
+      deadline,
+      call_token
+    )
   end
 
   @doc """
@@ -326,6 +423,141 @@ defmodule Zeroconf.Server do
     call_with_pending_timeout(server, {:reconfirm_record, record}, call_timeout)
   end
 
+  @doc false
+  @spec resolve_server_within(GenServer.server(), deadline()) ::
+          {:ok, pid()} | :not_found | :timeout
+  def resolve_server_within(pid, _deadline) when is_pid(pid), do: {:ok, pid}
+
+  def resolve_server_within(name, _deadline) when is_atom(name) do
+    case Process.whereis(name) do
+      pid when is_pid(pid) -> {:ok, pid}
+      nil -> :not_found
+    end
+  end
+
+  def resolve_server_within(server, :infinity) do
+    case GenServer.whereis(server) do
+      pid when is_pid(pid) -> {:ok, pid}
+      _other -> :not_found
+    end
+  end
+
+  def resolve_server_within(server, deadline) do
+    if deadline_expired?(deadline) do
+      :timeout
+    else
+      resolve_named_within(server, deadline)
+    end
+  end
+
+  defp resolve_named_within(server, deadline) do
+    caller = self()
+    tag = make_ref()
+
+    {watcher_pid, watcher_mon} =
+      :erlang.spawn_monitor(fn ->
+        run_server_lookup_watcher(caller, tag, server, deadline)
+      end)
+
+    await_watcher_result(watcher_pid, watcher_mon, tag, deadline)
+  end
+
+  defp run_server_lookup_watcher(caller, tag, server, deadline) do
+    caller_mon = Process.monitor(caller)
+    watcher = self()
+
+    {lookup_pid, lookup_mon} =
+      :erlang.spawn_monitor(fn ->
+        result =
+          case GenServer.whereis(server) do
+            found when is_pid(found) -> {:ok, found}
+            _other -> :not_found
+          end
+
+        Kernel.send(watcher, {tag, result})
+      end)
+
+    await_lookup_in_watcher(caller, caller_mon, lookup_pid, lookup_mon, tag, deadline)
+  end
+
+  defp await_lookup_in_watcher(caller, caller_mon, lookup_pid, lookup_mon, tag, deadline) do
+    remaining = tight_gen_call_timeout_for_deadline(deadline)
+
+    receive do
+      {^tag, result} ->
+        Process.demonitor(lookup_mon, [:flush])
+        Process.demonitor(caller_mon, [:flush])
+        reply = if deadline_expired?(deadline), do: :timeout, else: result
+        Kernel.send(caller, {tag, reply})
+
+      {:DOWN, ^caller_mon, :process, ^caller, _reason} ->
+        :erlang.exit(lookup_pid, :kill)
+        Process.demonitor(lookup_mon, [:flush])
+
+      {:DOWN, ^lookup_mon, :process, ^lookup_pid, _reason} ->
+        Process.demonitor(caller_mon, [:flush])
+        Kernel.send(caller, {tag, drain_lookup_result(tag, deadline)})
+    after
+      remaining ->
+        if deadline_expired?(deadline) do
+          stop_lookup_process(lookup_pid, lookup_mon, tag)
+          Process.demonitor(caller_mon, [:flush])
+          Kernel.send(caller, {tag, :timeout})
+        else
+          await_lookup_in_watcher(caller, caller_mon, lookup_pid, lookup_mon, tag, deadline)
+        end
+    end
+  end
+
+  defp await_watcher_result(watcher_pid, watcher_mon, tag, deadline) do
+    receive do
+      {^tag, result} ->
+        Process.demonitor(watcher_mon, [:flush])
+        if deadline_expired?(deadline), do: :timeout, else: result
+
+      {:DOWN, ^watcher_mon, :process, ^watcher_pid, _reason} ->
+        drain_lookup_result(tag, deadline)
+    end
+  end
+
+  defp drain_lookup_result(tag, deadline) do
+    receive do
+      {^tag, result} ->
+        if deadline_expired?(deadline), do: :timeout, else: result
+    after
+      0 -> :not_found
+    end
+  end
+
+  defp stop_lookup_process(pid, mon_ref, tag) do
+    :erlang.exit(pid, :kill)
+
+    receive do
+      {:DOWN, ^mon_ref, :process, ^pid, _reason} -> :ok
+    end
+
+    receive do
+      {^tag, _result} -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
+  defp call_discovery(server, request, :infinity, call_timeout) do
+    call_with_pending_timeout(server, request, call_timeout)
+  end
+
+  defp call_discovery(server, request, 0, _call_timeout) do
+    deadline = {:monotonic, :erlang.monotonic_time(:millisecond), false}
+    call_with_tight_discovery_deadline(server, request, deadline)
+  end
+
+  defp call_discovery(server, request, ms, _call_timeout)
+       when is_integer(ms) and ms > 0 and ms <= @max_timeout do
+    deadline = {:monotonic, :erlang.monotonic_time(:millisecond) + ms, false}
+    call_with_tight_discovery_deadline(server, request, deadline)
+  end
+
   defp call_with_pending_timeout(server, request, :infinity) do
     call_with_deadline(server, request, :infinity)
   end
@@ -357,8 +589,43 @@ defmodule Zeroconf.Server do
   end
 
   defp call_with_deadline(server, request, deadline) do
+    call_with_deadline_timeout(
+      server,
+      request,
+      deadline,
+      gen_call_timeout_for_deadline(deadline)
+    )
+  end
+
+  defp call_with_tight_discovery_deadline(server, request, deadline) do
+    case resolve_server_within(server, deadline) do
+      {:ok, pid} ->
+        cond do
+          node(pid) == node() and not Process.alive?(pid) ->
+            :erlang.exit({:noproc, {GenServer, :call, [server, request, 0]}})
+
+          deadline_expired?(deadline) ->
+            {:error, Error.new(:timeout, request_op(request))}
+
+          true ->
+            call_with_deadline_timeout(
+              pid,
+              request,
+              deadline,
+              tight_gen_call_timeout_for_deadline(deadline)
+            )
+        end
+
+      :not_found ->
+        :erlang.exit({:noproc, {GenServer, :call, [server, request, 0]}})
+
+      :timeout ->
+        {:error, Error.new(:timeout, request_op(request))}
+    end
+  end
+
+  defp call_with_deadline_timeout(server, request, deadline, gen_timeout) do
     call_token = make_ref()
-    gen_timeout = gen_call_timeout_for_deadline(deadline)
 
     try do
       case GenServer.call(
@@ -389,6 +656,7 @@ defmodule Zeroconf.Server do
   defp request_op({:browse_service_types, _opts}), do: :browse_service_types
   defp request_op({:browse_domains, _opts}), do: :browse_domains
   defp request_op({:watch_record, _name, _rr_type, _opts}), do: :watch_record
+  defp request_op({:query_watch_record, _name, _rr_type, _opts}), do: :watch_record
   defp request_op({:watch_host, _hostname, _opts}), do: :watch_host
   defp request_op({:resolve_service_meta, _instance, _opts}), do: :resolve_service
   defp request_op({:resolve_address, _ip, _opts}), do: :resolve_address
@@ -470,11 +738,17 @@ defmodule Zeroconf.Server do
           Process.demonitor(entry.mon_ref, [:flush])
         end
 
+        next_meta = cleanup_handle_meta(state.handle_meta, ref)
         {:ok, next_backend_state} = state.backend.cancel(entry.backend_ref, state.backend_state)
 
         next_state =
           drop_provisional_handoff_for_ref(
-            %{state | registry: next_registry, backend_state: next_backend_state},
+            %{
+              state
+              | registry: next_registry,
+                backend_state: next_backend_state,
+                handle_meta: next_meta
+            },
             ref
           )
 
@@ -619,6 +893,7 @@ defmodule Zeroconf.Server do
         from,
         :register_alias,
         owner,
+        {false, :infinity},
         call_ctx,
         state.backend.register_alias(
           hostname,
@@ -647,6 +922,7 @@ defmodule Zeroconf.Server do
         from,
         :register_record,
         owner,
+        {false, :infinity},
         call_ctx,
         state.backend.register_record(
           record,
@@ -694,24 +970,33 @@ defmodule Zeroconf.Server do
   defp handle_request(
          {:browse_services, type, opts},
          {caller_pid, _tag} = from,
-         {deadline, _use_handoff?, _call_token} = call_ctx,
+         {deadline, use_handoff?, call_token},
          state
        ) do
     with :ok <- Options.validate_non_empty_binary(type, :type),
-         {:ok, owner, backend_opts} <- Options.parse_browse_services_opts(opts, caller_pid),
-         :ok <- check_handle_admission(state, deadline, :browse_services) do
-      dispatch_tracked_handle(
-        state,
-        from,
-        :browse_services,
-        owner,
-        call_ctx,
-        state.backend.browse_services(
-          type,
-          put_deadline_opt(backend_opts, deadline),
-          state.backend_state
-        )
-      )
+         {:ok, owner, parsed_opts} <- Options.parse_browse_services_opts(opts, caller_pid) do
+      timeout = get_opt(parsed_opts, :timeout, :infinity)
+
+      {effective_deadline, watch_deadline} =
+        resolve_discovery_deadlines(deadline, use_handoff?, timeout)
+
+      case check_handle_admission(state, effective_deadline, :browse_services) do
+        :ok ->
+          backend_opts = put_deadline_opt(delete_opt(parsed_opts, :timeout), effective_deadline)
+
+          dispatch_tracked_handle(
+            state,
+            from,
+            :browse_services,
+            owner,
+            {true, watch_deadline},
+            {effective_deadline, use_handoff?, call_token},
+            state.backend.browse_services(type, backend_opts, state.backend_state)
+          )
+
+        {:error, err} ->
+          {:reply, {:error, err}, state}
+      end
     else
       {:error, err} ->
         {:reply, {:error, err}, state}
@@ -721,23 +1006,34 @@ defmodule Zeroconf.Server do
   defp handle_request(
          {:browse_service_types, opts},
          {caller_pid, _tag} = from,
-         {deadline, _use_handoff?, _call_token} = call_ctx,
+         {deadline, use_handoff?, call_token},
          state
        ) do
-    with {:ok, owner, backend_opts} <- Options.parse_browse_service_types_opts(opts, caller_pid),
-         :ok <- check_handle_admission(state, deadline, :browse_service_types) do
-      dispatch_tracked_handle(
-        state,
-        from,
-        :browse_service_types,
-        owner,
-        call_ctx,
-        state.backend.browse_service_types(
-          put_deadline_opt(backend_opts, deadline),
-          state.backend_state
-        )
-      )
-    else
+    case Options.parse_browse_service_types_opts(opts, caller_pid) do
+      {:ok, owner, parsed_opts} ->
+        timeout = get_opt(parsed_opts, :timeout, :infinity)
+
+        {effective_deadline, watch_deadline} =
+          resolve_discovery_deadlines(deadline, use_handoff?, timeout)
+
+        case check_handle_admission(state, effective_deadline, :browse_service_types) do
+          :ok ->
+            backend_opts = put_deadline_opt(delete_opt(parsed_opts, :timeout), effective_deadline)
+
+            dispatch_tracked_handle(
+              state,
+              from,
+              :browse_service_types,
+              owner,
+              {true, watch_deadline},
+              {effective_deadline, use_handoff?, call_token},
+              state.backend.browse_service_types(backend_opts, state.backend_state)
+            )
+
+          {:error, err} ->
+            {:reply, {:error, err}, state}
+        end
+
       {:error, err} ->
         {:reply, {:error, err}, state}
     end
@@ -746,23 +1042,34 @@ defmodule Zeroconf.Server do
   defp handle_request(
          {:browse_domains, opts},
          {caller_pid, _tag} = from,
-         {deadline, _use_handoff?, _call_token} = call_ctx,
+         {deadline, use_handoff?, call_token},
          state
        ) do
-    with {:ok, owner, backend_opts} <- Options.parse_browse_domains_opts(opts, caller_pid),
-         :ok <- check_handle_admission(state, deadline, :browse_domains) do
-      dispatch_tracked_handle(
-        state,
-        from,
-        :browse_domains,
-        owner,
-        call_ctx,
-        state.backend.browse_domains(
-          put_deadline_opt(backend_opts, deadline),
-          state.backend_state
-        )
-      )
-    else
+    case Options.parse_browse_domains_opts(opts, caller_pid) do
+      {:ok, owner, parsed_opts} ->
+        timeout = get_opt(parsed_opts, :timeout, :infinity)
+
+        {effective_deadline, watch_deadline} =
+          resolve_discovery_deadlines(deadline, use_handoff?, timeout)
+
+        case check_handle_admission(state, effective_deadline, :browse_domains) do
+          :ok ->
+            backend_opts = put_deadline_opt(delete_opt(parsed_opts, :timeout), effective_deadline)
+
+            dispatch_tracked_handle(
+              state,
+              from,
+              :browse_domains,
+              owner,
+              {true, watch_deadline},
+              {effective_deadline, use_handoff?, call_token},
+              state.backend.browse_domains(backend_opts, state.backend_state)
+            )
+
+          {:error, err} ->
+            {:reply, {:error, err}, state}
+        end
+
       {:error, err} ->
         {:reply, {:error, err}, state}
     end
@@ -771,25 +1078,60 @@ defmodule Zeroconf.Server do
   defp handle_request(
          {:watch_record, name, rr_type, opts},
          {caller_pid, _tag} = from,
+         {deadline, use_handoff?, call_token},
+         state
+       ) do
+    with :ok <- Options.validate_non_empty_binary(name, :name),
+         :ok <- Options.validate_rr_type(rr_type),
+         {:ok, owner, parsed_opts} <- Options.parse_watch_record_opts(opts, caller_pid) do
+      timeout = get_opt(parsed_opts, :timeout, :infinity)
+
+      {effective_deadline, watch_deadline} =
+        resolve_discovery_deadlines(deadline, use_handoff?, timeout)
+
+      case check_handle_admission(state, effective_deadline, :watch_record) do
+        :ok ->
+          backend_opts = put_deadline_opt(delete_opt(parsed_opts, :timeout), effective_deadline)
+
+          dispatch_tracked_handle(
+            state,
+            from,
+            :watch_record,
+            owner,
+            {true, watch_deadline},
+            {effective_deadline, use_handoff?, call_token},
+            state.backend.watch_record(name, rr_type, backend_opts, state.backend_state)
+          )
+
+        {:error, err} ->
+          {:reply, {:error, err}, state}
+      end
+    else
+      {:error, err} ->
+        {:reply, {:error, err}, state}
+    end
+  end
+
+  defp handle_request(
+         {:query_watch_record, name, rr_type, opts},
+         {caller_pid, _tag} = from,
          {deadline, _use_handoff?, _call_token} = call_ctx,
          state
        ) do
     with :ok <- Options.validate_non_empty_binary(name, :name),
          :ok <- Options.validate_rr_type(rr_type),
-         {:ok, owner, backend_opts} <- Options.parse_watch_record_opts(opts, caller_pid),
+         {:ok, owner, parsed_opts} <- Options.parse_watch_record_opts(opts, caller_pid),
          :ok <- check_handle_admission(state, deadline, :watch_record) do
+      backend_opts = put_deadline_opt(delete_opt(parsed_opts, :timeout), deadline)
+
       dispatch_tracked_handle(
         state,
         from,
         :watch_record,
         owner,
+        {false, :infinity},
         call_ctx,
-        state.backend.watch_record(
-          name,
-          rr_type,
-          put_deadline_opt(backend_opts, deadline),
-          state.backend_state
-        )
+        state.backend.watch_record(name, rr_type, backend_opts, state.backend_state)
       )
     else
       {:error, err} ->
@@ -811,6 +1153,7 @@ defmodule Zeroconf.Server do
         from,
         :watch_host,
         owner,
+        {false, :infinity},
         call_ctx,
         state.backend.watch_host(
           hostname,
@@ -918,6 +1261,10 @@ defmodule Zeroconf.Server do
   end
 
   @impl GenServer
+  def handle_info({:zeroconf_handle_timeout, ref}, state) do
+    {:noreply, expire_handle(state, ref)}
+  end
+
   def handle_info({:zeroconf_pending_timeout, pending_id, token}, state) do
     case Map.fetch(state.pending, token) do
       {:ok, %{id: ^pending_id}} ->
@@ -938,11 +1285,17 @@ defmodule Zeroconf.Server do
         handle_non_owner_down(mon_ref, msg, state)
 
       {entries, next_registry} ->
+        next_meta = cleanup_handle_meta_entries(state.handle_meta, entries)
         next_backend_state = cancel_entries(entries, state.backend, state.backend_state)
 
         next_state =
           drop_provisional_handoffs_for_entries(
-            %{state | registry: next_registry, backend_state: next_backend_state},
+            %{
+              state
+              | registry: next_registry,
+                backend_state: next_backend_state,
+                handle_meta: next_meta
+            },
             entries
           )
 
@@ -956,6 +1309,7 @@ defmodule Zeroconf.Server do
 
   @impl GenServer
   def terminate(reason, %__MODULE__{backend: backend, backend_state: backend_state} = state) do
+    cleanup_all_handle_meta(state.handle_meta)
     cleanup_pending_resources(state.pending_order, state.pending)
     cleanup_provisional_monitors(state.provisional_monitors)
     backend.terminate(reason, backend_state)
@@ -987,6 +1341,7 @@ defmodule Zeroconf.Server do
           from,
           :register_service,
           owner,
+          {false, :infinity},
           backend_ref,
           call_ctx,
           fn ref -> {:ok, ref, service} end
@@ -1098,6 +1453,7 @@ defmodule Zeroconf.Server do
          from,
          op,
          owner,
+         handle_spec,
          call_ctx,
          {:ok, backend_ref, next_bs}
        ) do
@@ -1106,6 +1462,7 @@ defmodule Zeroconf.Server do
       from,
       op,
       owner,
+      handle_spec,
       backend_ref,
       call_ctx,
       fn ref -> {:ok, ref} end
@@ -1117,6 +1474,7 @@ defmodule Zeroconf.Server do
          from,
          op,
          owner,
+         handle_spec,
          call_ctx,
          {:pending, token, next_bs}
        ) do
@@ -1124,7 +1482,7 @@ defmodule Zeroconf.Server do
       %{state | backend_state: next_bs},
       token,
       op,
-      {:tracked_handle, owner},
+      {:tracked_handle, owner, handle_spec},
       from,
       call_ctx
     )
@@ -1135,6 +1493,7 @@ defmodule Zeroconf.Server do
          _from,
          _op,
          _owner,
+         _handle_spec,
          _call_ctx,
          {:error, reason, next_bs}
        ) do
@@ -1146,6 +1505,7 @@ defmodule Zeroconf.Server do
          {caller_pid, _tag} = from,
          op,
          owner,
+         handle_spec,
          backend_ref,
          {deadline, _use_handoff?, _call_token} = call_ctx,
          reply_fn
@@ -1176,7 +1536,7 @@ defmodule Zeroconf.Server do
         {:reply, {:error, Error.new(:timeout, op)}, %{state | backend_state: next_bs}}
 
       true ->
-        reply_sync_handle(state, from, owner, backend_ref, call_ctx, reply_fn)
+        reply_sync_handle(state, from, owner, handle_spec, backend_ref, call_ctx, reply_fn)
     end
   end
 
@@ -1184,11 +1544,12 @@ defmodule Zeroconf.Server do
          state,
          {caller_pid, _tag},
          owner,
+         handle_spec,
          backend_ref,
          {_deadline, use_handoff?, call_token},
          reply_fn
        ) do
-    case track_handle(state, backend_ref, owner) do
+    case track_handle(state, backend_ref, owner, handle_spec) do
       {:ok, ref, tracked_state} ->
         public_reply = reply_fn.(ref)
 
@@ -1282,12 +1643,37 @@ defmodule Zeroconf.Server do
           Process.demonitor(entry.mon_ref, [:flush])
         end
 
+        next_meta = cleanup_handle_meta(state.handle_meta, ref)
         {:ok, next_bs} = state.backend.cancel(entry.backend_ref, state.backend_state)
 
         drop_provisional_handoff_for_ref(
-          %{state | registry: next_registry, backend_state: next_bs},
+          %{state | registry: next_registry, backend_state: next_bs, handle_meta: next_meta},
           ref
         )
+    end
+  end
+
+  defp expire_handle(%__MODULE__{registry: registry} = state, ref) do
+    case Registry.cancel(registry, ref) do
+      :error ->
+        state
+
+      {:ok, entry, action, next_registry} ->
+        if action == :demonitor do
+          Process.demonitor(entry.mon_ref, [:flush])
+        end
+
+        next_meta = cleanup_handle_meta(state.handle_meta, ref)
+        {:ok, next_bs} = state.backend.cancel(entry.backend_ref, state.backend_state)
+
+        next_state = %{
+          state
+          | registry: next_registry,
+            backend_state: next_bs,
+            handle_meta: next_meta
+        }
+
+        route_or_buffer_event(next_state, ref, entry.owner, :timeout)
     end
   end
 
@@ -1336,7 +1722,12 @@ defmodule Zeroconf.Server do
     end
   end
 
-  defp track_handle(%__MODULE__{registry: registry} = state, backend_ref, owner) do
+  defp track_handle(
+         %__MODULE__{registry: registry} = state,
+         backend_ref,
+         owner,
+         {suppress_batch_markers?, watch_deadline}
+       ) do
     {mon_ref, created_mon?} =
       case Registry.monitor_for_owner(registry, owner) do
         {:ok, existing_mon} -> {existing_mon, false}
@@ -1347,7 +1738,10 @@ defmodule Zeroconf.Server do
 
     case Registry.insert(registry, ref, backend_ref, owner, mon_ref) do
       {:ok, next_registry} ->
-        {:ok, ref, %{state | registry: next_registry}}
+        next_meta =
+          put_handle_meta(state.handle_meta, ref, suppress_batch_markers?, watch_deadline)
+
+        {:ok, ref, %{state | registry: next_registry, handle_meta: next_meta}}
 
       {:error, reason} ->
         if created_mon? do
@@ -1356,6 +1750,28 @@ defmodule Zeroconf.Server do
 
         {:error, Error.new(:invalid_state, reason), state}
     end
+  end
+
+  defp put_handle_meta(handle_meta, _ref, false, :infinity), do: handle_meta
+
+  defp put_handle_meta(handle_meta, ref, suppress_batch_markers?, :infinity) do
+    Map.put(handle_meta, ref, %{
+      suppress_batch_markers?: suppress_batch_markers?,
+      deadline: :infinity,
+      timer_ref: nil
+    })
+  end
+
+  defp put_handle_meta(handle_meta, ref, suppress_batch_markers?, deadline_ms)
+       when is_integer(deadline_ms) do
+    remaining = min(max(deadline_ms - :erlang.monotonic_time(:millisecond), 0), @max_timeout)
+    timer_ref = Process.send_after(self(), {:zeroconf_handle_timeout, ref}, remaining)
+
+    Map.put(handle_meta, ref, %{
+      suppress_batch_markers?: suppress_batch_markers?,
+      deadline: deadline_ms,
+      timer_ref: timer_ref
+    })
   end
 
   defp fetch_handle(registry, ref) do
@@ -1412,7 +1828,7 @@ defmodule Zeroconf.Server do
     next_state =
       case Registry.lookup_by_backend_ref(state.registry, backend_ref) do
         {:ok, %{ref: ref, owner: owner}} ->
-          route_or_buffer_event(state, ref, owner, payload)
+          handle_backend_event(state, ref, owner, backend_ref, payload, batch_retired)
 
         :error ->
           state
@@ -1429,7 +1845,7 @@ defmodule Zeroconf.Server do
        ) do
     case Registry.lookup_by_backend_ref(state.registry, backend_ref) do
       {:ok, %{ref: ref, owner: owner}} ->
-        next_state = retire_terminal_handle(state, ref, owner, payload)
+        next_state = handle_terminal_event_for_ref(state, ref, owner, payload)
         do_process_backend_events(rest, batch_retired, deferred_terminals, next_state)
 
       :error ->
@@ -1556,6 +1972,7 @@ defmodule Zeroconf.Server do
       state,
       entry,
       owner,
+      {false, :infinity},
       backend_ref,
       batch_retired,
       deferred_terminals,
@@ -1565,7 +1982,7 @@ defmodule Zeroconf.Server do
 
   defp deliver_pending_reply(
          state,
-         %{kind: {:tracked_handle, owner}} = entry,
+         %{kind: {:tracked_handle, owner, handle_spec}} = entry,
          {:handle, backend_ref},
          batch_retired,
          deferred_terminals
@@ -1574,6 +1991,7 @@ defmodule Zeroconf.Server do
       state,
       entry,
       owner,
+      handle_spec,
       backend_ref,
       batch_retired,
       deferred_terminals,
@@ -1660,13 +2078,22 @@ defmodule Zeroconf.Server do
          state,
          %{from: from, mon_ref: caller_mon} = entry,
          owner,
+         handle_spec,
          backend_ref,
          batch_retired,
          deferred_terminals,
          reply_fn
        ) do
     if alive_local?(owner) do
-      finish_pending_handle(state, entry, owner, backend_ref, deferred_terminals, reply_fn)
+      finish_pending_handle(
+        state,
+        entry,
+        owner,
+        handle_spec,
+        backend_ref,
+        deferred_terminals,
+        reply_fn
+      )
     else
       Process.demonitor(caller_mon, [:flush])
 
@@ -1688,17 +2115,18 @@ defmodule Zeroconf.Server do
          state,
          %{from: from, mon_ref: caller_mon} = entry,
          owner,
+         handle_spec,
          backend_ref,
          deferred_terminals,
          reply_fn
        ) do
-    case track_handle(state, backend_ref, owner) do
+    case track_handle(state, backend_ref, owner, handle_spec) do
       {:ok, ref, tracked_state} ->
         replied_state =
           reply_pending_tracked_handle(tracked_state, entry, owner, ref, reply_fn.(ref))
 
         case Map.fetch(deferred_terminals, backend_ref) do
-          {:ok, payload} -> retire_terminal_handle(replied_state, ref, owner, payload)
+          {:ok, payload} -> handle_terminal_event_for_ref(replied_state, ref, owner, payload)
           :error -> replied_state
         end
 
@@ -1754,20 +2182,113 @@ defmodule Zeroconf.Server do
     {handoff_token, next_state}
   end
 
+  defp handle_backend_event(state, ref, owner, backend_ref, payload, batch_retired) do
+    case Map.fetch(state.handle_meta, ref) do
+      {:ok, %{deadline: deadline, suppress_batch_markers?: suppress?}} ->
+        cond do
+          handle_deadline_expired?(deadline) ->
+            expire_backend_event_handle(state, ref, owner, backend_ref, batch_retired)
+
+          suppress? and batch_marker?(payload) ->
+            state
+
+          true ->
+            route_or_buffer_event(state, ref, owner, payload)
+        end
+
+      :error ->
+        route_or_buffer_event(state, ref, owner, payload)
+    end
+  end
+
+  defp expire_backend_event_handle(state, ref, owner, backend_ref, batch_retired) do
+    if Map.has_key?(batch_retired, backend_ref) do
+      retire_terminal_handle(state, ref, owner, :timeout)
+    else
+      expire_handle(state, ref)
+    end
+  end
+
+  defp handle_terminal_event_for_ref(state, ref, owner, payload) do
+    case Map.fetch(state.handle_meta, ref) do
+      {:ok, %{deadline: deadline, suppress_batch_markers?: suppress?}} ->
+        cond do
+          handle_deadline_expired?(deadline) ->
+            retire_terminal_handle(state, ref, owner, :timeout)
+
+          suppress? and payload == :done ->
+            retire_terminal_handle_silent(state, ref)
+
+          true ->
+            retire_terminal_handle(state, ref, owner, payload)
+        end
+
+      :error ->
+        retire_terminal_handle(state, ref, owner, payload)
+    end
+  end
+
   defp retire_terminal_handle(state, ref, owner, payload) do
     routed_state = route_or_buffer_event(state, ref, owner, payload)
+    retire_terminal_handle_silent(routed_state, ref)
+  end
 
-    case Registry.cancel(routed_state.registry, ref) do
+  defp retire_terminal_handle_silent(state, ref) do
+    next_meta = cleanup_handle_meta(state.handle_meta, ref)
+
+    case Registry.cancel(state.registry, ref) do
       {:ok, entry, action, next_registry} ->
         if action == :demonitor do
           Process.demonitor(entry.mon_ref, [:flush])
         end
 
-        %{routed_state | registry: next_registry}
+        %{state | registry: next_registry, handle_meta: next_meta}
 
       :error ->
-        routed_state
+        %{state | handle_meta: next_meta}
     end
+  end
+
+  defp batch_marker?(:all_for_now), do: true
+  defp batch_marker?(:done), do: true
+  defp batch_marker?(_other), do: false
+
+  defp handle_deadline_expired?(:infinity), do: false
+
+  defp handle_deadline_expired?(deadline_ms) when is_integer(deadline_ms) do
+    :erlang.monotonic_time(:millisecond) >= deadline_ms
+  end
+
+  defp cleanup_handle_meta(handle_meta, ref) do
+    case :maps.take(ref, handle_meta) do
+      :error ->
+        handle_meta
+
+      {%{timer_ref: timer_ref}, next_meta} ->
+        cancel_timer_safe(timer_ref)
+        next_meta
+    end
+  end
+
+  defp cleanup_handle_meta_entries(handle_meta, []), do: handle_meta
+
+  defp cleanup_handle_meta_entries(handle_meta, [%{ref: ref} | rest]) do
+    cleanup_handle_meta_entries(cleanup_handle_meta(handle_meta, ref), rest)
+  end
+
+  defp cleanup_all_handle_meta(handle_meta) do
+    cancel_handle_meta_timers(:maps.keys(handle_meta), handle_meta)
+  end
+
+  defp cancel_handle_meta_timers([], _handle_meta), do: :ok
+
+  defp cancel_handle_meta_timers([ref | rest], handle_meta) do
+    case Map.fetch(handle_meta, ref) do
+      {:ok, %{timer_ref: timer_ref}} -> cancel_timer_safe(timer_ref)
+      :error -> :ok
+    end
+
+    cancel_handle_meta_timers(rest, handle_meta)
   end
 
   defp route_or_buffer_event(
@@ -1905,7 +2426,7 @@ defmodule Zeroconf.Server do
   end
 
   defp handle_creating_kind?({:register_service, _owner}), do: true
-  defp handle_creating_kind?({:tracked_handle, _owner}), do: true
+  defp handle_creating_kind?({:tracked_handle, _owner, _handle_spec}), do: true
   defp handle_creating_kind?(_other), do: false
 
   defp retire_abandoned_pending(state, token, kind) do
@@ -1934,6 +2455,24 @@ defmodule Zeroconf.Server do
   defp resolve_effective_deadline(_deadline, false, opts_timeout),
     do: relative_deadline(opts_timeout)
 
+  defp resolve_discovery_deadlines(setup_deadline, _use_handoff?, :infinity) do
+    {setup_deadline, :infinity}
+  end
+
+  defp resolve_discovery_deadlines(
+         {:monotonic, deadline_ms, _zero_ok?} = setup_deadline,
+         true,
+         _ms
+       ) do
+    {setup_deadline, deadline_ms}
+  end
+
+  defp resolve_discovery_deadlines(_setup_deadline, _use_handoff?, ms)
+       when is_integer(ms) and ms >= 0 do
+    deadline_ms = :erlang.monotonic_time(:millisecond) + ms
+    {{:monotonic, deadline_ms, false}, deadline_ms}
+  end
+
   defp validate_deadline(:infinity), do: :ok
 
   defp validate_deadline({:relative, ms})
@@ -1961,6 +2500,10 @@ defmodule Zeroconf.Server do
 
   defp append_opt([], key, value), do: [{key, value}]
   defp append_opt([head | rest], key, value), do: [head | append_opt(rest, key, value)]
+
+  defp delete_opt([], _key), do: []
+  defp delete_opt([{key, _val} | rest], key), do: delete_opt(rest, key)
+  defp delete_opt([head | rest], key), do: [head | delete_opt(rest, key)]
 
   defp deadline_expired?(:infinity), do: false
   defp deadline_expired?({:relative, _ms}), do: false

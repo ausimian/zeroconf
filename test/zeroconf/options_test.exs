@@ -91,8 +91,8 @@ defmodule Zeroconf.OptionsTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
                Options.parse_browse_services_opts([subtype: "_admin"], caller)
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :timeout}}} =
-               Options.parse_browse_service_types_opts([timeout: 100], caller)
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :family}}} =
+               Options.parse_browse_service_types_opts([family: :inet], caller)
 
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :domain}}} =
                Options.parse_browse_domains_opts([domain: "local"], caller)
@@ -244,26 +244,37 @@ defmodule Zeroconf.OptionsTest do
     test "stream discovery parsers normalize valid options and reject :owner and :into" do
       pid = self()
 
-      assert {:ok, [domain: "local", interface_index: 0]} ==
+      assert {:ok, [domain: "local", interface_index: 0, timeout: :infinity]} ==
                Options.parse_browse_services_stream_opts([])
 
-      assert {:ok, [domain: "corp.", interface_index: 2]} ==
-               Options.parse_browse_services_stream_opts(domain: "corp.", interface_index: 2)
+      assert {:ok, [domain: "corp.", interface_index: 2, timeout: 1_500]} ==
+               Options.parse_browse_services_stream_opts(
+                 domain: "corp.",
+                 interface_index: 2,
+                 timeout: 1_500
+               )
 
-      assert {:ok, [domain: "local", interface_index: 0]} ==
+      assert {:ok, [domain: "local", interface_index: 0, timeout: :infinity]} ==
                Options.parse_browse_service_types_stream_opts([])
 
-      assert {:ok, [type: :browse, interface_index: 0]} ==
+      assert {:ok, [domain: "local", interface_index: 0, timeout: 0]} ==
+               Options.parse_browse_service_types_stream_opts(timeout: 0)
+
+      assert {:ok, [type: :browse, interface_index: 0, timeout: :infinity]} ==
                Options.parse_browse_domains_stream_opts([])
 
-      assert {:ok, [type: :register, interface_index: 3]} ==
-               Options.parse_browse_domains_stream_opts(type: :register, interface_index: 3)
+      assert {:ok, [type: :register, interface_index: 3, timeout: @max_u32]} ==
+               Options.parse_browse_domains_stream_opts(
+                 type: :register,
+                 interface_index: 3,
+                 timeout: @max_u32
+               )
 
-      assert {:ok, [class: :in, interface_index: 0]} ==
+      assert {:ok, [class: :in, interface_index: 0, timeout: :infinity]} ==
                Options.parse_watch_record_stream_opts([])
 
-      assert {:ok, [class: 3, interface_index: 4]} ==
-               Options.parse_watch_record_stream_opts(class: 3, interface_index: 4)
+      assert {:ok, [class: 3, interface_index: 4, timeout: 250]} ==
+               Options.parse_watch_record_stream_opts(class: 3, interface_index: 4, timeout: 250)
 
       for parser <- [
             &Options.parse_browse_services_stream_opts/1,
@@ -277,40 +288,58 @@ defmodule Zeroconf.OptionsTest do
         assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :into}}} =
                  parser.(into: pid)
 
+        assert {:error, %Error{reason: :invalid_option, detail: {:timeout, -1}}} =
+                 parser.(timeout: -1)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:timeout, 4_294_967_296}}} =
+                 parser.(timeout: @max_u32 + 1)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :timeout}}} =
+                 parser.(timeout: 100, timeout: 200)
+
         assert {:error, %Error{reason: :invalid_option, detail: {:opts, :bad}}} = parser.(:bad)
       end
     end
 
-    test "public discovery parsers dispatch :stream vs :into and validate :into and :owner" do
+    test "public discovery parsers dispatch :stream vs :into and validate :into, :timeout, and :owner" do
       pid = self()
 
-      assert {:stream, {:ok, [domain: "local", interface_index: 0]}} ==
+      assert {:stream, {:ok, [domain: "local", interface_index: 0, timeout: :infinity]}} ==
                Options.parse_public_browse_services_opts([])
 
-      assert {:into, {:ok, pid, [domain: "corp.", interface_index: 2]}} ==
+      assert {:into, {:ok, pid, [domain: "corp.", interface_index: 2, timeout: 500]}} ==
                Options.parse_public_browse_services_opts(
                  domain: "corp.",
                  interface_index: 2,
+                 timeout: 500,
                  into: pid
                )
 
-      assert {:stream, {:ok, [domain: "local", interface_index: 0]}} ==
+      assert {:stream, {:ok, [domain: "local", interface_index: 0, timeout: :infinity]}} ==
                Options.parse_public_browse_service_types_opts([])
 
-      assert {:into, {:ok, pid, [domain: "local", interface_index: 1]}} ==
-               Options.parse_public_browse_service_types_opts(interface_index: 1, into: pid)
+      assert {:into, {:ok, pid, [domain: "local", interface_index: 1, timeout: 0]}} ==
+               Options.parse_public_browse_service_types_opts(
+                 interface_index: 1,
+                 timeout: 0,
+                 into: pid
+               )
 
-      assert {:stream, {:ok, [type: :browse, interface_index: 0]}} ==
+      assert {:stream, {:ok, [type: :browse, interface_index: 0, timeout: :infinity]}} ==
                Options.parse_public_browse_domains_opts([])
 
-      assert {:into, {:ok, pid, [type: :register, interface_index: 0]}} ==
+      assert {:into, {:ok, pid, [type: :register, interface_index: 0, timeout: :infinity]}} ==
                Options.parse_public_browse_domains_opts(type: :register, into: pid)
 
-      assert {:stream, {:ok, [class: :in, interface_index: 0]}} ==
+      assert {:stream, {:ok, [class: :in, interface_index: 0, timeout: :infinity]}} ==
                Options.parse_public_watch_record_opts([])
 
-      assert {:into, {:ok, pid, [class: :in, interface_index: 4]}} ==
-               Options.parse_public_watch_record_opts(interface_index: 4, into: pid)
+      assert {:into, {:ok, pid, [class: :in, interface_index: 4, timeout: 1_000]}} ==
+               Options.parse_public_watch_record_opts(
+                 interface_index: 4,
+                 timeout: 1_000,
+                 into: pid
+               )
 
       for parser <- [
             &Options.parse_public_browse_services_opts/1,
@@ -339,6 +368,12 @@ defmodule Zeroconf.OptionsTest do
         assert {:into,
                 {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :into}}}} =
                  parser.(into: pid, into: pid)
+
+        assert {:stream, {:error, %Error{reason: :invalid_option, detail: {:timeout, -1}}}} =
+                 parser.(timeout: -1)
+
+        assert {:into, {:error, %Error{reason: :invalid_option, detail: {:timeout, -1}}}} =
+                 parser.(into: pid, timeout: -1)
 
         assert {:stream, {:error, %Error{reason: :invalid_option, detail: {:opts, :bad}}}} =
                  parser.(:bad)

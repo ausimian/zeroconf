@@ -116,7 +116,7 @@ defmodule ZeroconfTest do
       for ref <- [b1, b2, b3, w1], do: assert(:ok = Zeroconf.cancel(zc, ref))
 
       assert [{:record_added, ^rec}] =
-               Zeroconf.watch_record(zc, "myalias.local", :txt) |> Enum.to_list()
+               Zeroconf.watch_record(zc, "myalias.local", :txt) |> Enum.take(1)
 
       # Resolution & streams
       inst = %Instance{name: "Demo", type: "_http._tcp", domain: "local", interface_index: 4}
@@ -139,7 +139,7 @@ defmodule ZeroconfTest do
   end
 
   describe "discovery lazy stream mode (default)" do
-    test "all four discovery functions are lazy, yield event payloads across :all_for_now, re-enumerate, and clean up on halt" do
+    test "all four discovery functions are lazy, exclude :all_for_now and :done, re-enumerate, and clean up on halt" do
       inst1 = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 1}
       inst2 = %Instance{name: "API", type: "_http._tcp", domain: "local", interface_index: 1}
       rec1 = %Record{name: "app.local", type: :txt, rdata: <<3, "v=1">>}
@@ -153,22 +153,27 @@ defmodule ZeroconfTest do
             browse_services_events: [
               {:service_added, inst1},
               :all_for_now,
+              :done,
               {:service_removed, inst1},
+              :all_for_now,
               {:service_added, inst2}
             ],
             browse_service_types_events: [
               {:service_type_added, "_http._tcp", "local", 0},
               :all_for_now,
+              :done,
               {:service_type_removed, "_http._tcp", "local", 0}
             ],
             browse_domains_events: [
               {:domain_added, "local", 0},
               :all_for_now,
+              :done,
               {:domain_removed, "local", 0}
             ],
             watch_record_events: [
               {:record_added, rec1},
               :all_for_now,
+              :done,
               {:record_removed, rec1},
               {:record_added, rec2}
             ]
@@ -190,10 +195,9 @@ defmodule ZeroconfTest do
 
       assert [
                {:service_added, ^inst1},
-               :all_for_now,
                {:service_removed, ^inst1},
                {:service_added, ^inst2}
-             ] = Enum.take(s_services, 4)
+             ] = Enum.take(s_services, 3)
 
       assert_receive {:mock_backend, {:handle_allocated, :browse_services, id1}}
       assert_receive {:mock_backend, {:backend_cancel, ^id1, 1}}
@@ -206,28 +210,25 @@ defmodule ZeroconfTest do
 
       assert [
                {:service_type_added, "_http._tcp", "local", 0},
-               :all_for_now,
                {:service_type_removed, "_http._tcp", "local", 0}
-             ] = Enum.take(s_types, 3)
+             ] = Enum.take(s_types, 2)
 
       assert_receive {:mock_backend, {:handle_allocated, :browse_service_types, tid}}
       assert_receive {:mock_backend, {:backend_cancel, ^tid, 1}}
 
       assert [
                {:domain_added, "local", 0},
-               :all_for_now,
                {:domain_removed, "local", 0}
-             ] = Enum.take(s_domains, 3)
+             ] = Enum.take(s_domains, 2)
 
       assert_receive {:mock_backend, {:handle_allocated, :browse_domains, did}}
       assert_receive {:mock_backend, {:backend_cancel, ^did, 1}}
 
       assert [
                {:record_added, ^rec1},
-               :all_for_now,
                {:record_removed, ^rec1},
                {:record_added, ^rec2}
-             ] = Enum.take(s_records, 4)
+             ] = Enum.take(s_records, 3)
 
       assert_receive {:mock_backend, {:handle_allocated, :watch_record, rid, _, _, _}}
       assert_receive {:mock_backend, {:backend_cancel, ^rid, 1}}
@@ -235,6 +236,7 @@ defmodule ZeroconfTest do
       state = :sys.get_state(zc)
       assert state.registry.refs == %{}
       assert state.registry.monitors == %{}
+      assert state.handle_meta == %{}
     end
 
     test "raises %Zeroconf.Error{} on startup failure, runtime error event, and server disconnect" do
@@ -558,6 +560,187 @@ defmodule ZeroconfTest do
       assert {:ok, rref} = Zeroconf.register_record(zc, rec, owner: owner_pid)
 
       for ref <- [sref, aref, rref], do: assert(:ok = Zeroconf.cancel(zc, ref))
+    end
+  end
+
+  describe "continuous discovery timeouts (stream and into: pid)" do
+    test "supports timeout: 0, finite timeout, and timeout: :infinity across all four functions in stream mode" do
+      inst1 = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 0}
+      inst2 = %Instance{name: "Late", type: "_http._tcp", domain: "local", interface_index: 0}
+      rec1 = %Record{name: "app.local", type: :txt, rdata: <<3, "k=1">>}
+      rec2 = %Record{name: "app.local", type: :txt, rdata: <<3, "k=2">>}
+
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [
+            notify: self(),
+            browse_services_events: [
+              {:service_added, inst1},
+              :all_for_now,
+              :done,
+              {:delay, 250, {:service_added, inst2}}
+            ],
+            browse_service_types_events: [
+              {:service_type_added, "_http._tcp", "local", 0},
+              :all_for_now,
+              {:delay, 250, {:service_type_added, "_ssh._tcp", "local", 0}}
+            ],
+            browse_domains_events: [
+              {:domain_added, "local", 0},
+              :done,
+              {:delay, 250, {:domain_added, "corp.", 0}}
+            ],
+            watch_record_events: [
+              {:record_added, rec1},
+              :all_for_now,
+              :done,
+              {:delay, 250, {:record_added, rec2}}
+            ]
+          ]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      # timeout: 0 yields [] immediately without backend calls
+      assert [] == Zeroconf.browse_services(zc, "_http._tcp", timeout: 0) |> Enum.to_list()
+      assert [] == Zeroconf.browse_service_types(zc, timeout: 0) |> Enum.to_list()
+      assert [] == Zeroconf.browse_domains(zc, timeout: 0) |> Enum.to_list()
+      assert [] == Zeroconf.watch_record(zc, "app.local", :txt, timeout: 0) |> Enum.to_list()
+
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+      refute_receive {:mock_backend, {:browse_service_types, _}}
+      refute_receive {:mock_backend, {:browse_domains, _}}
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
+
+      # finite timeout ends normally without yielding :timeout, :all_for_now, or :done
+      assert [{:service_added, ^inst1}] =
+               Zeroconf.browse_services(zc, "_http._tcp", timeout: 80) |> Enum.to_list()
+
+      assert [{:service_type_added, "_http._tcp", "local", 0}] =
+               Zeroconf.browse_service_types(zc, timeout: 80) |> Enum.to_list()
+
+      assert [{:domain_added, "local", 0}] =
+               Zeroconf.browse_domains(zc, timeout: 80) |> Enum.to_list()
+
+      assert [{:record_added, ^rec1}] =
+               Zeroconf.watch_record(zc, "app.local", :txt, timeout: 80) |> Enum.to_list()
+
+      # :infinity stays open until consumer halts
+      assert [{:service_added, ^inst1}, {:service_added, ^inst2}] =
+               Zeroconf.browse_services(zc, "_http._tcp", timeout: :infinity) |> Enum.take(2)
+
+      # Invalid timeout raises eagerly in stream mode
+      for call <- [
+            fn -> Zeroconf.browse_services(zc, "_http._tcp", timeout: -1) end,
+            fn -> Zeroconf.browse_service_types(zc, timeout: 0x1_0000_0000) end,
+            fn -> Zeroconf.browse_domains(zc, timeout: "100") end,
+            fn -> Zeroconf.watch_record(zc, "app.local", :txt, timeout: 10, timeout: 20) end
+          ] do
+        err = assert_raise Error, call
+        assert err.reason == :invalid_option
+      end
+    end
+
+    test "supports timeout: 0, finite timeout, and timeout: :infinity across all four functions in into: pid mode" do
+      inst1 = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 0}
+      rec1 = %Record{name: "app.local", type: :txt, rdata: <<3, "k=1">>}
+
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [
+            notify: self(),
+            browse_services_events: [{:service_added, inst1}, :all_for_now, :done],
+            browse_service_types_events: [
+              {:service_type_added, "_http._tcp", "local", 0},
+              :all_for_now,
+              :done
+            ],
+            browse_domains_events: [{:domain_added, "local", 0}, :all_for_now, :done],
+            watch_record_events: [{:record_added, rec1}, :all_for_now, :done]
+          ]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      # timeout: 0 returns {:error, %Error{reason: :timeout}} without opening backend handles or sending {ref, :timeout}
+      assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 0)
+
+      assert {:error, %Error{reason: :timeout, detail: :browse_service_types}} =
+               Zeroconf.browse_service_types(zc, into: self(), timeout: 0)
+
+      assert {:error, %Error{reason: :timeout, detail: :browse_domains}} =
+               Zeroconf.browse_domains(zc, into: self(), timeout: 0)
+
+      assert {:error, %Error{reason: :timeout, detail: :watch_record}} =
+               Zeroconf.watch_record(zc, "app.local", :txt, into: self(), timeout: 0)
+
+      refute_receive {:mock_backend, {:browse_services, _, _}}
+      refute_receive {:mock_backend, {:browse_service_types, _}}
+      refute_receive {:mock_backend, {:browse_domains, _}}
+      refute_receive {:mock_backend, {:watch_record, _, _, _}}
+
+      # Finite timeout delivers real events (excluding :all_for_now and :done) and then {ref, :timeout} once
+      assert {:ok, sref} = Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 60)
+      assert {:ok, tref} = Zeroconf.browse_service_types(zc, into: self(), timeout: 60)
+      assert {:ok, dref} = Zeroconf.browse_domains(zc, into: self(), timeout: 60)
+      assert {:ok, wref} = Zeroconf.watch_record(zc, "app.local", :txt, into: self(), timeout: 60)
+
+      assert_receive {^sref, {:service_added, ^inst1}}, 200
+      assert_receive {^tref, {:service_type_added, "_http._tcp", "local", 0}}, 200
+      assert_receive {^dref, {:domain_added, "local", 0}}, 200
+      assert_receive {^wref, {:record_added, ^rec1}}, 200
+
+      assert_receive {^sref, :timeout}, 300
+      assert_receive {^tref, :timeout}, 300
+      assert_receive {^dref, :timeout}, 300
+      assert_receive {^wref, :timeout}, 300
+
+      for ref <- [sref, tref, dref, wref] do
+        assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+        refute_receive {^ref, :all_for_now}, 10
+        refute_receive {^ref, :done}, 10
+        refute_receive {^ref, :timeout}, 10
+      end
+
+      # Explicit timeout: :infinity stays active until cancelled
+      assert {:ok, iref} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: :infinity)
+
+      assert_receive {^iref, {:service_added, ^inst1}}, 200
+      refute_receive {^iref, :timeout}, 80
+      assert :ok = Zeroconf.cancel(zc, iref)
+
+      # Invalid timeout returns {:error, %Error{reason: :invalid_option}} in message mode
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, -1}}} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: -1)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, 0x1_0000_0000}}} =
+               Zeroconf.browse_service_types(zc, into: self(), timeout: 0x1_0000_0000)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, "bad"}}} =
+               Zeroconf.browse_domains(zc, into: self(), timeout: "bad")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :timeout}}} =
+               Zeroconf.watch_record(zc, "app.local", :txt,
+                 into: self(),
+                 timeout: 10,
+                 timeout: 20
+               )
+
+      state = :sys.get_state(zc)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+      assert state.handle_meta == %{}
+    end
+
+    test "message-mode timeout: 0 returns :disconnected when server is unavailable" do
+      missing = :"zeroconf_missing_zero_#{System.unique_integer([:positive])}"
+
+      assert {:error, %Error{reason: :disconnected}} =
+               Zeroconf.browse_services(missing, "_http._tcp", into: self(), timeout: 0)
     end
   end
 end

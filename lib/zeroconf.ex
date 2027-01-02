@@ -48,6 +48,29 @@ defmodule Zeroconf do
   @type rr_class :: Record.rr_class()
   @type family :: :any | :inet | :inet6
 
+  @typedoc """
+  Public continuous discovery event payloads delivered by `browse_services/3`,
+  `browse_service_types/2`, `browse_domains/2`, and `watch_record/4`.
+
+  In lazy stream mode, events are yielded directly without `:timeout` (finite
+  expiry terminates the stream normally) and `{:error, %Zeroconf.Error{}}`
+  raises. In `into: pid` message mode, events are delivered to `pid` as
+  `{ref, event}`, including `{ref, :timeout}` when a finite `:timeout` expires
+  and `{ref, {:error, %Zeroconf.Error{}}}` on runtime errors. Internal daemon
+  batch markers (`:all_for_now` and `:done`) are never delivered to callers.
+  """
+  @type discovery_event ::
+          {:service_added, Instance.t()}
+          | {:service_removed, Instance.t()}
+          | {:service_type_added, String.t(), String.t(), non_neg_integer()}
+          | {:service_type_removed, String.t(), String.t(), non_neg_integer()}
+          | {:domain_added, String.t(), non_neg_integer()}
+          | {:domain_removed, String.t(), non_neg_integer()}
+          | {:record_added, Record.t()}
+          | {:record_removed, Record.t()}
+          | :timeout
+          | {:error, Error.t()}
+
   # ---------------------------------------------------------------------------
   # Lifecycle
   # ---------------------------------------------------------------------------
@@ -195,36 +218,54 @@ defmodule Zeroconf do
 
   By default (when `:into` is omitted), returns a lazy `Enumerable.t()` stream
   of event payloads (`{:service_added, %Zeroconf.Instance{}}`,
-  `{:service_removed, %Zeroconf.Instance{}}`, `:all_for_now`). Options are
+  `{:service_removed, %Zeroconf.Instance{}}`). Internal daemon batch markers
+  (`:all_for_now`, `:done`) are excluded and never end the watch. Options are
   validated eagerly up front (raising `%Zeroconf.Error{reason: :invalid_option}`
   on invalid, unknown, or duplicate options), and no subscription is opened on
   `server` until enumeration begins. Re-enumerating opens a fresh independent
-  subscription. Streams do not stop on `:all_for_now`, clean up promptly on
-  early halt (such as `Enum.take/2`), consumer exception, or enumerator exit,
-  and raise `%Zeroconf.Error{}` on startup failure, runtime `{:error, error}`
-  events, or server disconnect.
+  subscription. With a finite `:timeout`, one monotonic deadline starts when
+  enumeration begins, covers both watch setup and consumption (never reset by
+  arriving events), ends the stream normally without yielding `:timeout` or
+  raising on expiry, and cancels the backend watch promptly even if the consumer
+  is paused (`timeout: 0` yields `[]` without opening a watch). Streams clean up
+  promptly on early halt (such as `Enum.take/2`), consumer exception, or
+  enumerator exit, and raise `%Zeroconf.Error{}` on startup failure (other than
+  finite `:timeout` expiry), runtime `{:error, error}` events, or server
+  disconnect.
 
   When `into: pid` is provided, immediately opens a subscription on `server`
   owned by `pid` and returns `{:ok, ref}` or `{:error, %Zeroconf.Error{}}`
   (including `{:error, %Zeroconf.Error{reason: :invalid_option}}` if `:into` is
-  not a `pid()` or another option is invalid). Events are delivered to `pid` as
-  `{ref, event}` messages until `Zeroconf.cancel/2` is called or `pid` exits.
+  not a `pid()` or another option is invalid). With a finite `:timeout`, one
+  monotonic deadline starts at the call and covers both setup and active
+  subscription lifetime (never reset by arriving events): if setup fails or
+  expires before a handle is established (including `timeout: 0`), returns
+  `{:error, %Zeroconf.Error{}}` without returning a ref or sending
+  `{ref, :timeout}`; once `{:ok, ref}` is returned, expiry cancels the backend
+  watch and delivers `{ref, :timeout}` once to `pid` (after which
+  `Zeroconf.cancel/2` returns `{:error, :not_found}`). Events are delivered to
+  `pid` as `{ref, event}` messages (`{:service_added, instance}`,
+  `{:service_removed, instance}`, `:timeout`, `{:error, error}`) until
+  `Zeroconf.cancel/2` is called, the deadline expires, a terminal error occurs,
+  or `pid` exits.
 
   ## Options
 
     * `:domain` — domain to browse (default `"local"`).
     * `:interface_index` — network interface index (`0` for all interfaces),
       default `0`.
+    * `:timeout` — absolute deadline in milliseconds (`0..0xFFFF_FFFF`) or
+      `:infinity` (default `:infinity`).
     * `:into` — optional recipient `pid()` opting into immediate `{ref, event}`
       message delivery instead of a lazy stream. `:owner` is not accepted; use
       `:into` instead.
 
   ## Examples
 
-      Zeroconf.browse_services(zc, "_http._tcp")
-      |> Enum.take(5)
+      Zeroconf.browse_services(zc, "_http._tcp", timeout: 3_000)
+      |> Enum.to_list()
 
-      {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self())
+      {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 3_000)
       :ok = Zeroconf.cancel(zc, ref)
   """
   @spec browse_services(server(), String.t(), keyword()) ::
@@ -259,20 +300,27 @@ defmodule Zeroconf do
 
   By default (when `:into` is omitted), returns a lazy `Enumerable.t()` stream
   of event payloads (`{:service_type_added, type, domain, interface_index}`,
-  `{:service_type_removed, type, domain, interface_index}`, `:all_for_now`).
+  `{:service_type_removed, type, domain, interface_index}`). Internal daemon
+  batch markers (`:all_for_now`, `:done`) are excluded and never end the watch.
   Options are validated eagerly up front (raising
-  `%Zeroconf.Error{reason: :invalid_option}` on invalid options), and startup
-  or runtime operational failures raise `%Zeroconf.Error{}`.
+  `%Zeroconf.Error{reason: :invalid_option}` on invalid options), finite
+  `:timeout` ends the stream normally on expiry (`timeout: 0` yields `[]`
+  without opening a watch), and other startup or runtime operational failures
+  raise `%Zeroconf.Error{}`.
 
   When `into: pid` is provided, immediately subscribes on `server` with `pid`
   as the monitored owner and returns `{:ok, ref}` or
-  `{:error, %Zeroconf.Error{}}`, delivering `{ref, event}` messages to `pid`.
+  `{:error, %Zeroconf.Error{}}`, delivering `{ref, event}` messages (including
+  `{ref, :timeout}` once on finite expiry after `{:ok, ref}` is returned) to
+  `pid`.
 
   ## Options
 
     * `:domain` — domain to browse (default `"local"`).
     * `:interface_index` — network interface index (`0` for all interfaces),
       default `0`.
+    * `:timeout` — absolute deadline in milliseconds (`0..0xFFFF_FFFF`) or
+      `:infinity` (default `:infinity`).
     * `:into` — optional recipient `pid()` opting into immediate `{ref, event}`
       message delivery instead of a lazy stream. `:owner` is not accepted; use
       `:into` instead.
@@ -302,20 +350,27 @@ defmodule Zeroconf do
 
   By default (when `:into` is omitted), returns a lazy `Enumerable.t()` stream
   of event payloads (`{:domain_added, domain, interface_index}`,
-  `{:domain_removed, domain, interface_index}`, `:all_for_now`). Options are
+  `{:domain_removed, domain, interface_index}`). Internal daemon batch markers
+  (`:all_for_now`, `:done`) are excluded and never end the watch. Options are
   validated eagerly up front (raising
-  `%Zeroconf.Error{reason: :invalid_option}` on invalid options), and startup
-  or runtime operational failures raise `%Zeroconf.Error{}`.
+  `%Zeroconf.Error{reason: :invalid_option}` on invalid options), finite
+  `:timeout` ends the stream normally on expiry (`timeout: 0` yields `[]`
+  without opening a watch), and other startup or runtime operational failures
+  raise `%Zeroconf.Error{}`.
 
   When `into: pid` is provided, immediately subscribes on `server` with `pid`
   as the monitored owner and returns `{:ok, ref}` or
-  `{:error, %Zeroconf.Error{}}`, delivering `{ref, event}` messages to `pid`.
+  `{:error, %Zeroconf.Error{}}`, delivering `{ref, event}` messages (including
+  `{ref, :timeout}` once on finite expiry after `{:ok, ref}` is returned) to
+  `pid`.
 
   ## Options
 
     * `:type` — `:browse` (default) or `:register`.
     * `:interface_index` — network interface index (`0` for all interfaces),
       default `0`.
+    * `:timeout` — absolute deadline in milliseconds (`0..0xFFFF_FFFF`) or
+      `:infinity` (default `:infinity`).
     * `:into` — optional recipient `pid()` opting into immediate `{ref, event}`
       message delivery instead of a lazy stream. `:owner` is not accepted; use
       `:into` instead.
@@ -345,20 +400,27 @@ defmodule Zeroconf do
 
   By default (when `:into` is omitted), returns a lazy `Enumerable.t()` stream
   of event payloads (`{:record_added, %Zeroconf.Record{}}`,
-  `{:record_removed, %Zeroconf.Record{}}`, `:all_for_now`). Options are
+  `{:record_removed, %Zeroconf.Record{}}`). Internal daemon batch markers
+  (`:all_for_now`, `:done`) are excluded and never end the watch. Options are
   validated eagerly up front (raising
-  `%Zeroconf.Error{reason: :invalid_option}` on invalid options), and startup
-  or runtime operational failures raise `%Zeroconf.Error{}`.
+  `%Zeroconf.Error{reason: :invalid_option}` on invalid options), finite
+  `:timeout` ends the stream normally on expiry (`timeout: 0` yields `[]`
+  without opening a watch), and other startup or runtime operational failures
+  raise `%Zeroconf.Error{}`.
 
   When `into: pid` is provided, immediately subscribes on `server` with `pid`
   as the monitored owner and returns `{:ok, ref}` or
-  `{:error, %Zeroconf.Error{}}`, delivering `{ref, event}` messages to `pid`.
+  `{:error, %Zeroconf.Error{}}`, delivering `{ref, event}` messages (including
+  `{ref, :timeout}` once on finite expiry after `{:ok, ref}` is returned) to
+  `pid`.
 
   ## Options
 
     * `:class` — DNS record class, default `:in`.
     * `:interface_index` — network interface index (`0` for all interfaces),
       default `0`.
+    * `:timeout` — absolute deadline in milliseconds (`0..0xFFFF_FFFF`) or
+      `:infinity` (default `:infinity`).
     * `:into` — optional recipient `pid()` opting into immediate `{ref, event}`
       message delivery instead of a lazy stream. `:owner` is not accepted; use
       `:into` instead.

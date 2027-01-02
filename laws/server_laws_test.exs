@@ -935,6 +935,7 @@ defmodule Zeroconf.ServerLawsTest do
       not history.bad_reply? and
       map_size(reg.refs) == map_size(reg.backend_refs) and
       map_size(reg.owners) == map_size(reg.monitors) and
+      map_size(state.handle_meta) <= map_size(reg.refs) and
       map_size(state.pending) == map_size(state.pending_monitors) and
       map_size(state.pending) == list_length(state.pending_order, 0) and
       map_size(state.provisional_handoffs) == map_size(state.provisional_monitors) and
@@ -952,6 +953,7 @@ defmodule Zeroconf.ServerLawsTest do
       not history.bad_reply? and
       map_size(reg.refs) == map_size(reg.backend_refs) and
       map_size(reg.owners) == map_size(reg.monitors) and
+      map_size(state.handle_meta) <= map_size(reg.refs) and
       map_size(state.pending) == map_size(state.pending_monitors) and
       map_size(state.pending) == list_length(state.pending_order, 0) and
       map_size(state.provisional_handoffs) == map_size(state.provisional_monitors) and
@@ -969,6 +971,7 @@ defmodule Zeroconf.ServerLawsTest do
           map_size(reg.backend_refs) == 0 and
           map_size(reg.owners) == 0 and
           map_size(reg.monitors) == 0 and
+          map_size(state.handle_meta) == 0 and
           map_size(state.pending) == 0 and
           map_size(state.pending_monitors) == 0 and
           state.pending_order == [] and
@@ -997,6 +1000,7 @@ defmodule Zeroconf.ServerLawsTest do
           map_size(reg.backend_refs) == 0 and
           map_size(reg.owners) == 0 and
           map_size(reg.monitors) == 0 and
+          map_size(state.handle_meta) == 0 and
           map_size(state.pending) == 0 and
           map_size(state.pending_monitors) == 0 and
           state.pending_order == [] and
@@ -1022,6 +1026,7 @@ defmodule Zeroconf.ServerLawsTest do
     postlude "postlude/server"
 
     cutoff &:erlang.monotonic_time/1
+    cutoff &Server.resolve_server_within/2
 
     dynamic &ServerLawBackend.init/1
     dynamic &ServerLawBackend.register_service/2
@@ -1052,6 +1057,7 @@ defmodule Zeroconf.ServerLawsTest do
           backend_refs,
           monitors,
           owners,
+          handle_meta,
           pending,
           pending_monitors,
           pending_order,
@@ -1077,6 +1083,7 @@ defmodule Zeroconf.ServerLawsTest do
               backend: backend,
               backend_state: backend_state,
               registry: reg,
+              handle_meta: handle_meta,
               pending: pending,
               pending_monitors: pending_monitors,
               pending_order: pending_order,
@@ -1089,7 +1096,7 @@ defmodule Zeroconf.ServerLawsTest do
               {:reply, {:error, :not_found}, state}
           ),
         proof: ~LEAN"""
-        exact ServerProofs.cancel_unknown_law backend backend_state refs backend_refs monitors owners pending pending_monitors pending_order abandoned_pending provisional_handoffs provisional_monitors caller ref requires
+        exact ServerProofs.cancel_unknown_law backend backend_state refs backend_refs monitors owners handle_meta pending pending_monitors pending_order abandoned_pending provisional_handoffs provisional_monitors caller ref requires
         """
 
     # Reachability, post-cancel suppression, unknown/duplicate cancel idempotency,
