@@ -2098,6 +2098,147 @@ defmodule Zeroconf.ServerTest do
       assert final_state.backend_state.cancelled == ["/batch/timeout-live"]
       refute_receive {:mock_backend, {:backend_cancel, _, _}}
     end
+
+    test "reversed batch [{:terminal_event, ...}, {:pending_reply, ...}] retires handle once and releases monitors for live caller" do
+      server = start_server(pending_ops: [:browse_services, :register_service])
+      err1 = Error.new(:daemon_error, :first_terminal)
+      err2 = Error.new(:daemon_error, :second_terminal)
+      svc = %Service{name: "RevSvc", type: "_http._tcp", domain: "local", port: 4000}
+      live_owner = self()
+
+      # 1. Provisional handoff path (caller != owner): both {:handle, _} and {:service_registered, _, _}.
+      t_handle =
+        Task.async(fn ->
+          Server.browse_services(server, "_http._tcp", [owner: live_owner], :infinity)
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok_h, _}}
+
+      t_svc =
+        Task.async(fn ->
+          Server.register_service(
+            server,
+            [name: "RevSvc", type: "_http._tcp", port: 4000, owner: live_owner],
+            :infinity
+          )
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :register_service, tok_s, _}}
+
+      # Emit duplicate terminal events BEFORE pending_reply (and a trailing one after) to prove
+      # only the first terminal event is delivered once per handle.
+      send(
+        server,
+        {:mock_events,
+         [
+           {:terminal_event, "/rev/handle", {:error, err1}},
+           {:terminal_event, "/rev/handle", {:error, err2}},
+           {:pending_reply, tok_h, {:handle, "/rev/handle"}},
+           {:terminal_event, "/rev/handle", {:error, err2}},
+           {:terminal_event, "/rev/svc", {:error, err1}},
+           {:pending_reply, tok_s, {:service_registered, "/rev/svc", svc}}
+         ]}
+      )
+
+      assert {:ok, ref_h} = Task.await(t_handle, 1_000)
+      assert {:ok, ref_s, ^svc} = Task.await(t_svc, 1_000)
+
+      assert_receive {:zeroconf, ^ref_h, {:error, ^err1}}
+      assert_receive {:zeroconf, ^ref_s, {:error, ^err1}}
+
+      # Wait for :ack_handoff casts to complete and verify zero refs, zero monitors, zero cancels.
+      wait_until(fn ->
+        state = :sys.get_state(server)
+        state.provisional_handoffs == %{} and state.provisional_monitors == %{}
+      end)
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.backend_refs == %{}
+      assert state.registry.owners == %{}
+      assert state.registry.monitors == %{}
+      assert {:monitors, []} = Process.info(server, :monitors)
+      assert state.backend_state.cancelled == []
+
+      refute_receive {:zeroconf, ^ref_h, _}
+      refute_receive {:zeroconf, ^ref_s, _}
+      assert {:error, :not_found} = Zeroconf.cancel(server, ref_h)
+      assert {:error, :not_found} = Zeroconf.cancel(server, ref_s)
+      refute_receive {:mock_backend, {:backend_cancel, _, _}}
+
+      # 2. Direct non-provisional path (caller === owner, :infinity): {:handle, _} and {:service_registered, _, _}.
+      test_pid = self()
+
+      direct_owner =
+        spawn(fn ->
+          {:ok, d_ref_h} = Server.browse_services(server, "_http._tcp", [], :infinity)
+          send(test_pid, {:direct_handle_ref, d_ref_h})
+
+          {:ok, d_ref_s, _} =
+            Server.register_service(
+              server,
+              [name: "RevSvc", type: "_http._tcp", port: 4000],
+              :infinity
+            )
+
+          send(test_pid, {:direct_svc_ref, d_ref_s})
+
+          receive do
+            {:zeroconf, ^d_ref_h, {:error, ^err1}} -> send(test_pid, :got_direct_h_err)
+          end
+
+          receive do
+            {:zeroconf, ^d_ref_s, {:error, ^err1}} -> send(test_pid, :got_direct_s_err)
+          end
+
+          receive do
+            {:zeroconf, _, _} = extra -> send(test_pid, {:unexpected_extra, extra})
+          after
+            50 -> send(test_pid, :direct_done)
+          end
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, d_tok_h, _}}
+
+      send(
+        server,
+        {:mock_events,
+         [
+           {:terminal_event, "/rev/direct-h", {:error, err1}},
+           {:pending_reply, d_tok_h, {:handle, "/rev/direct-h"}}
+         ]}
+      )
+
+      assert_receive {:direct_handle_ref, d_ref_h}
+      assert_receive {:mock_backend, {:pending_started, :register_service, d_tok_s, _}}
+
+      send(
+        server,
+        {:mock_events,
+         [
+           {:terminal_event, "/rev/direct-s", {:error, err1}},
+           {:pending_reply, d_tok_s, {:service_registered, "/rev/direct-s", svc}}
+         ]}
+      )
+
+      assert_receive {:direct_svc_ref, d_ref_s}
+      assert_receive :got_direct_h_err
+      assert_receive :got_direct_s_err
+      assert_receive :direct_done
+      refute_receive {:unexpected_extra, _}
+
+      final_state = :sys.get_state(server)
+      assert final_state.registry.refs == %{}
+      assert final_state.registry.owners == %{}
+      assert final_state.registry.monitors == %{}
+      assert {:monitors, []} = Process.info(server, :monitors)
+      assert final_state.backend_state.cancelled == []
+      assert {:error, :not_found} = Zeroconf.cancel(server, d_ref_h)
+      assert {:error, :not_found} = Zeroconf.cancel(server, d_ref_s)
+      refute_receive {:mock_backend, {:backend_cancel, _, _}}
+
+      refute Process.alive?(direct_owner)
+    end
   end
 
   defp wait_until(pred, attempts \\ 50)

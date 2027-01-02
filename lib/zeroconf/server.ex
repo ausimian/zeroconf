@@ -1423,7 +1423,7 @@ defmodule Zeroconf.Server do
 
   defp process_backend_events(events, state) do
     batch_retired = collect_batch_terminal_handles(events, %{})
-    do_process_backend_events(events, batch_retired, state)
+    do_process_backend_events(events, batch_retired, %{}, state)
   end
 
   defp collect_batch_terminal_handles([], acc), do: acc
@@ -1436,9 +1436,14 @@ defmodule Zeroconf.Server do
     collect_batch_terminal_handles(rest, acc)
   end
 
-  defp do_process_backend_events([], _batch_retired, state), do: state
+  defp do_process_backend_events([], _batch_retired, _deferred_terminals, state), do: state
 
-  defp do_process_backend_events([{:event, backend_ref, payload} | rest], batch_retired, state) do
+  defp do_process_backend_events(
+         [{:event, backend_ref, payload} | rest],
+         batch_retired,
+         deferred_terminals,
+         state
+       ) do
     next_state =
       case Registry.lookup_by_backend_ref(state.registry, backend_ref) do
         {:ok, %{ref: ref, owner: owner}} ->
@@ -1448,45 +1453,70 @@ defmodule Zeroconf.Server do
           state
       end
 
-    do_process_backend_events(rest, batch_retired, next_state)
+    do_process_backend_events(rest, batch_retired, deferred_terminals, next_state)
   end
 
   defp do_process_backend_events(
          [{:terminal_event, backend_ref, payload} | rest],
          batch_retired,
+         deferred_terminals,
          state
        ) do
-    next_state =
-      case Registry.lookup_by_backend_ref(state.registry, backend_ref) do
-        {:ok, %{ref: ref, owner: owner}} ->
-          retire_terminal_handle(state, ref, owner, payload)
+    case Registry.lookup_by_backend_ref(state.registry, backend_ref) do
+      {:ok, %{ref: ref, owner: owner}} ->
+        next_state = retire_terminal_handle(state, ref, owner, payload)
+        do_process_backend_events(rest, batch_retired, deferred_terminals, next_state)
 
-        :error ->
-          state
-      end
+      :error ->
+        next_deferred =
+          if Map.has_key?(deferred_terminals, backend_ref) do
+            deferred_terminals
+          else
+            Map.put(deferred_terminals, backend_ref, payload)
+          end
 
-    do_process_backend_events(rest, batch_retired, next_state)
+        do_process_backend_events(rest, batch_retired, next_deferred, state)
+    end
   end
 
   defp do_process_backend_events(
          [{:pending_reply, token, result} | rest],
          batch_retired,
+         deferred_terminals,
          state
        ) do
-    next_state = complete_pending(state, token, result, batch_retired)
-    do_process_backend_events(rest, batch_retired, next_state)
+    next_state = complete_pending(state, token, result, batch_retired, deferred_terminals)
+    next_deferred = drop_deferred_for_reply(deferred_terminals, result)
+    do_process_backend_events(rest, batch_retired, next_deferred, next_state)
   end
 
-  defp do_process_backend_events([{:pending_retired, token} | rest], batch_retired, state) do
+  defp do_process_backend_events(
+         [{:pending_retired, token} | rest],
+         batch_retired,
+         deferred_terminals,
+         state
+       ) do
     next_state = %{state | abandoned_pending: Map.delete(state.abandoned_pending, token)}
-    do_process_backend_events(rest, batch_retired, next_state)
+    do_process_backend_events(rest, batch_retired, deferred_terminals, next_state)
   end
 
-  defp do_process_backend_events([_other | rest], batch_retired, state) do
-    do_process_backend_events(rest, batch_retired, state)
+  defp do_process_backend_events([_other | rest], batch_retired, deferred_terminals, state) do
+    do_process_backend_events(rest, batch_retired, deferred_terminals, state)
   end
 
-  defp complete_pending(state, token, result, batch_retired) do
+  defp drop_deferred_for_reply(deferred_terminals, _result)
+       when map_size(deferred_terminals) == 0,
+       do: deferred_terminals
+
+  defp drop_deferred_for_reply(deferred_terminals, {:handle, backend_ref}),
+    do: Map.delete(deferred_terminals, backend_ref)
+
+  defp drop_deferred_for_reply(deferred_terminals, {:service_registered, backend_ref, _svc}),
+    do: Map.delete(deferred_terminals, backend_ref)
+
+  defp drop_deferred_for_reply(deferred_terminals, _other), do: deferred_terminals
+
+  defp complete_pending(state, token, result, batch_retired, deferred_terminals) do
     case take_pending(state, token) do
       :error ->
         handle_abandoned_late_reply(state, token, result, batch_retired)
@@ -1526,7 +1556,7 @@ defmodule Zeroconf.Server do
             %{next_state | backend_state: next_bs}
 
           true ->
-            deliver_pending_reply(next_state, entry, result, batch_retired)
+            deliver_pending_reply(next_state, entry, result, batch_retired, deferred_terminals)
         end
     end
   end
@@ -1554,29 +1584,44 @@ defmodule Zeroconf.Server do
          state,
          %{kind: {:register_service, owner}} = entry,
          {:service_registered, backend_ref, %Service{} = service},
-         batch_retired
+         batch_retired,
+         deferred_terminals
        ) do
-    deliver_pending_handle(state, entry, owner, backend_ref, batch_retired, fn ref ->
-      {:ok, ref, service}
-    end)
+    deliver_pending_handle(
+      state,
+      entry,
+      owner,
+      backend_ref,
+      batch_retired,
+      deferred_terminals,
+      fn ref -> {:ok, ref, service} end
+    )
   end
 
   defp deliver_pending_reply(
          state,
          %{kind: {:tracked_handle, owner}} = entry,
          {:handle, backend_ref},
-         batch_retired
+         batch_retired,
+         deferred_terminals
        ) do
-    deliver_pending_handle(state, entry, owner, backend_ref, batch_retired, fn ref ->
-      {:ok, ref}
-    end)
+    deliver_pending_handle(
+      state,
+      entry,
+      owner,
+      backend_ref,
+      batch_retired,
+      deferred_terminals,
+      fn ref -> {:ok, ref} end
+    )
   end
 
   defp deliver_pending_reply(
          state,
          %{kind: {:value, :resolve_service}, from: from, mon_ref: mon_ref},
          {:value, %Service{} = service},
-         _batch_retired
+         _batch_retired,
+         _deferred_terminals
        ) do
     Process.demonitor(mon_ref, [:flush])
     GenServer.reply(from, {:ok, service})
@@ -1587,7 +1632,8 @@ defmodule Zeroconf.Server do
          state,
          %{kind: {:value, :resolve_address}, from: from, mon_ref: mon_ref},
          {:value, hostname},
-         _batch_retired
+         _batch_retired,
+         _deferred_terminals
        )
        when is_binary(hostname) do
     Process.demonitor(mon_ref, [:flush])
@@ -1599,7 +1645,8 @@ defmodule Zeroconf.Server do
          state,
          %{kind: :ok, from: from, mon_ref: mon_ref},
          :ok,
-         _batch_retired
+         _batch_retired,
+         _deferred_terminals
        ) do
     Process.demonitor(mon_ref, [:flush])
     GenServer.reply(from, :ok)
@@ -1610,7 +1657,8 @@ defmodule Zeroconf.Server do
          state,
          %{from: from, mon_ref: mon_ref},
          {:error, reason},
-         _batch_retired
+         _batch_retired,
+         _deferred_terminals
        ) do
     Process.demonitor(mon_ref, [:flush])
     GenServer.reply(from, {:error, reason})
@@ -1621,7 +1669,8 @@ defmodule Zeroconf.Server do
          state,
          %{from: from, mon_ref: mon_ref},
          unexpected,
-         batch_retired
+         batch_retired,
+         _deferred_terminals
        ) do
     Process.demonitor(mon_ref, [:flush])
 
@@ -1648,10 +1697,11 @@ defmodule Zeroconf.Server do
          owner,
          backend_ref,
          batch_retired,
+         deferred_terminals,
          reply_fn
        ) do
     if alive_local?(owner) do
-      finish_pending_handle(state, entry, owner, backend_ref, reply_fn)
+      finish_pending_handle(state, entry, owner, backend_ref, deferred_terminals, reply_fn)
     else
       Process.demonitor(caller_mon, [:flush])
 
@@ -1674,11 +1724,18 @@ defmodule Zeroconf.Server do
          %{from: from, mon_ref: caller_mon} = entry,
          owner,
          backend_ref,
+         deferred_terminals,
          reply_fn
        ) do
     case track_handle(state, backend_ref, owner) do
       {:ok, ref, tracked_state} ->
-        reply_pending_tracked_handle(tracked_state, entry, owner, ref, reply_fn.(ref))
+        replied_state =
+          reply_pending_tracked_handle(tracked_state, entry, owner, ref, reply_fn.(ref))
+
+        case Map.fetch(deferred_terminals, backend_ref) do
+          {:ok, payload} -> retire_terminal_handle(replied_state, ref, owner, payload)
+          :error -> replied_state
+        end
 
       {:error, err, unchanged_state} ->
         Process.demonitor(caller_mon, [:flush])

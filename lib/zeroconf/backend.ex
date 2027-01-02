@@ -318,6 +318,11 @@ defmodule Zeroconf.Backend do
   list of `{:event, handle, event}`, `{:terminal_event, handle, event}`,
   `{:pending_reply, token, result}`, and/or `{:pending_retired, token}` tuples.
 
+  When a single returned event batch contains both a handle-creating
+  `{:pending_reply, token, result}` and `{:event, handle, event}` or
+  `{:terminal_event, handle, event}` for that same `handle`, backends should
+  emit `{:pending_reply, ...}` before the handle events.
+
   Returning `{:stop, reason, events, state}` flushes `events`, fails any
   remaining pending callers with `{:error, %Zeroconf.Error{reason: :disconnected}}`,
   and then stops `Zeroconf.Server` with `reason` (running `c:terminate/2` and
