@@ -256,7 +256,7 @@ Zeroconf.browse_services(zc, "_http._tcp", domain: "local", interface_index: 0)
 Zeroconf.browse_service_types(zc, domain: "local", interface_index: 0)
 # Yields {:service_type_added | :service_type_removed, type, domain, interface_index}
 
-Zeroconf.browse_domains(zc, type: :browse | :register, interface_index: 0)
+Zeroconf.browse_domains(zc, type: :browse, interface_index: 0) # or type: :register
 # Yields {:domain_added | :domain_removed, domain, interface_index}
 
 Zeroconf.watch_record(zc, "myalias.local", :txt, class: :in, interface_index: 0)

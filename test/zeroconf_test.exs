@@ -451,6 +451,61 @@ defmodule ZeroconfTest do
       refute_receive {:mock_backend, {:browse_domains, _}}
       refute_receive {:mock_backend, {:watch_record, _, _, _}}
     end
+
+    test "returns {:error, %Zeroconf.Error{reason: :disconnected}} without crashing when server is unregistered or stopped" do
+      missing = :"zeroconf_missing_into_#{System.unique_integer([:positive])}"
+
+      {:ok, stopped} = Zeroconf.start_link(backend: MockBackend)
+      assert :ok = GenServer.stop(stopped, :normal)
+
+      for target <- [missing, stopped] do
+        assert {:error, %Error{reason: :disconnected}} =
+                 Zeroconf.browse_services(target, "_http._tcp", into: self())
+
+        assert {:error, %Error{reason: :disconnected}} =
+                 Zeroconf.browse_service_types(target, into: self())
+
+        assert {:error, %Error{reason: :disconnected}} =
+                 Zeroconf.browse_domains(target, into: self())
+
+        assert {:error, %Error{reason: :disconnected}} =
+                 Zeroconf.watch_record(target, "app.local", :txt, into: self())
+      end
+    end
+
+    test "normalizes unstructured pending backend errors into {:error, %Zeroconf.Error{}} in message mode" do
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: MockBackend,
+          backend_opts: [
+            notify: self(),
+            pending_ops: [
+              :browse_services,
+              :browse_service_types,
+              :browse_domains,
+              :watch_record
+            ]
+          ]
+        )
+
+      assert_receive {:mock_backend, {:backend_init, _}}
+
+      calls = [
+        {:browse_services, fn -> Zeroconf.browse_services(zc, "_http._tcp", into: self()) end},
+        {:browse_service_types, fn -> Zeroconf.browse_service_types(zc, into: self()) end},
+        {:browse_domains, fn -> Zeroconf.browse_domains(zc, into: self()) end},
+        {:watch_record, fn -> Zeroconf.watch_record(zc, "app.local", :txt, into: self()) end}
+      ]
+
+      for {op, call} <- calls do
+        task = Task.async(call)
+        assert_receive {:mock_backend, {:pending_started, ^op, token, _}}, 500
+        send(zc, {:mock_pending_reply, token, {:error, :collision}})
+
+        assert {:error, %Error{reason: :daemon_error, detail: :collision}} =
+                 Task.await(task, 1_000)
+      end
+    end
   end
 
   describe "migration from :owner to :into" do

@@ -231,19 +231,26 @@ defmodule Zeroconf do
           Enumerable.t() | {:ok, ref()} | {:error, Error.t()}
   def browse_services(server, type, opts \\ []) do
     case Options.parse_public_browse_services_opts(opts) do
-      {:stream, result} ->
-        with :ok <- Options.validate_non_empty_binary(type, :type),
-             {:ok, parsed_opts} <- result do
-          Zeroconf.Stream.browse_services(server, type, parsed_opts)
-        else
-          {:error, %Error{} = err} -> raise err
-        end
+      {:stream, result} -> browse_services_stream(server, type, result)
+      {:into, result} -> browse_services_into(server, type, result)
+    end
+  end
 
-      {:into, result} ->
-        with :ok <- Options.validate_non_empty_binary(type, :type),
-             {:ok, pid, parsed_opts} <- result do
-          Server.browse_services(server, type, Keyword.put(parsed_opts, :owner, pid))
-        end
+  defp browse_services_stream(server, type, result) do
+    with :ok <- Options.validate_non_empty_binary(type, :type),
+         {:ok, parsed_opts} <- result do
+      Zeroconf.Stream.browse_services(server, type, parsed_opts)
+    else
+      {:error, %Error{} = err} -> raise err
+    end
+  end
+
+  defp browse_services_into(server, type, result) do
+    with :ok <- Options.validate_non_empty_binary(type, :type),
+         {:ok, pid, parsed_opts} <- result do
+      subscribe_into(fn ->
+        Server.browse_services(server, type, Keyword.put(parsed_opts, :owner, pid))
+      end)
     end
   end
 
@@ -281,7 +288,9 @@ defmodule Zeroconf do
         raise err
 
       {:into, {:ok, pid, parsed_opts}} ->
-        Server.browse_service_types(server, Keyword.put(parsed_opts, :owner, pid))
+        subscribe_into(fn ->
+          Server.browse_service_types(server, Keyword.put(parsed_opts, :owner, pid))
+        end)
 
       {:into, {:error, %Error{} = err}} ->
         {:error, err}
@@ -322,7 +331,9 @@ defmodule Zeroconf do
         raise err
 
       {:into, {:ok, pid, parsed_opts}} ->
-        Server.browse_domains(server, Keyword.put(parsed_opts, :owner, pid))
+        subscribe_into(fn ->
+          Server.browse_domains(server, Keyword.put(parsed_opts, :owner, pid))
+        end)
 
       {:into, {:error, %Error{} = err}} ->
         {:error, err}
@@ -356,21 +367,28 @@ defmodule Zeroconf do
           Enumerable.t() | {:ok, ref()} | {:error, Error.t()}
   def watch_record(server, name, rr_type, opts \\ []) do
     case Options.parse_public_watch_record_opts(opts) do
-      {:stream, result} ->
-        with :ok <- Options.validate_non_empty_binary(name, :name),
-             :ok <- Options.validate_rr_type(rr_type),
-             {:ok, parsed_opts} <- result do
-          Zeroconf.Stream.watch_record(server, name, rr_type, parsed_opts)
-        else
-          {:error, %Error{} = err} -> raise err
-        end
+      {:stream, result} -> watch_record_stream(server, name, rr_type, result)
+      {:into, result} -> watch_record_into(server, name, rr_type, result)
+    end
+  end
 
-      {:into, result} ->
-        with :ok <- Options.validate_non_empty_binary(name, :name),
-             :ok <- Options.validate_rr_type(rr_type),
-             {:ok, pid, parsed_opts} <- result do
-          Server.watch_record(server, name, rr_type, Keyword.put(parsed_opts, :owner, pid))
-        end
+  defp watch_record_stream(server, name, rr_type, result) do
+    with :ok <- Options.validate_non_empty_binary(name, :name),
+         :ok <- Options.validate_rr_type(rr_type),
+         {:ok, parsed_opts} <- result do
+      Zeroconf.Stream.watch_record(server, name, rr_type, parsed_opts)
+    else
+      {:error, %Error{} = err} -> raise err
+    end
+  end
+
+  defp watch_record_into(server, name, rr_type, result) do
+    with :ok <- Options.validate_non_empty_binary(name, :name),
+         :ok <- Options.validate_rr_type(rr_type),
+         {:ok, pid, parsed_opts} <- result do
+      subscribe_into(fn ->
+        Server.watch_record(server, name, rr_type, Keyword.put(parsed_opts, :owner, pid))
+      end)
     end
   end
 
@@ -440,6 +458,17 @@ defmodule Zeroconf do
   def detect_backend({:unix, :linux}), do: ensure_backend_loaded(@avahi_backend)
   def detect_backend({:unix, :darwin}), do: ensure_backend_loaded(@bonjour_backend)
   def detect_backend(os_type), do: {:error, Error.new(:unsupported, {:os_type, os_type})}
+
+  defp subscribe_into(subscribe_fun) do
+    case subscribe_fun.() do
+      {:ok, ref} -> {:ok, ref}
+      {:error, %Error{} = err} -> {:error, err}
+      {:error, reason} -> {:error, Error.new(:daemon_error, reason)}
+    end
+  catch
+    :exit, reason ->
+      {:error, Error.new(:disconnected, reason)}
+  end
 
   defp resolve_backend(nil), do: detect_backend(:os.type())
   defp resolve_backend(backend) when is_atom(backend), do: ensure_backend_loaded(backend)
