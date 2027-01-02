@@ -2922,6 +2922,96 @@ defmodule Zeroconf.ServerTest do
       refute_receive {:mock_backend, {:browse_services, _, _}}, 30
       refute_event(30)
     end
+
+    defmodule SlowViaRegistry do
+      def whereis_name({:delay, pid, delay_ms}) do
+        Process.sleep(delay_ms)
+        pid
+      end
+
+      def whereis_name({:agent, agent}) do
+        Agent.get(agent, & &1)
+      end
+    end
+
+    test "message-mode finite discovery bounds slow :via lookups and pins PID across registry reassignment" do
+      # 1. 120ms :via lookup on 40ms timeout returns :timeout promptly without opening a watch
+      server = start_server()
+      t0 = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+               Zeroconf.browse_services(
+                 {:via, SlowViaRegistry, {:delay, server, 120}},
+                 "_slow-via._tcp",
+                 into: self(),
+                 timeout: 40
+               )
+
+      assert System.monotonic_time(:millisecond) - t0 < 200
+      refute_receive {:mock_backend, {:browse_services, "_slow-via._tcp", _}}, 30
+
+      # 2. Slow :via lookup + suspended server shares one remaining budget
+      :sys.suspend(server)
+      t1 = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+               Zeroconf.browse_services(
+                 {:via, SlowViaRegistry, {:delay, server, 20}},
+                 "_susp-via._tcp",
+                 into: self(),
+                 timeout: 60
+               )
+
+      assert System.monotonic_time(:millisecond) - t1 < 250
+      :sys.resume(server)
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:browse_services, "_susp-via._tcp", _}}, 30
+
+      # 3. Registry reassignment during async setup still acks handoff on the original pinned PID
+      server1 = start_server(pending_ops: [:browse_services])
+      server2 = start_server()
+      {:ok, agent} = Agent.start_link(fn -> server1 end)
+      on_exit(fn -> if Process.alive?(agent), do: Agent.stop(agent) end)
+
+      test_pid = self()
+      inst = %Instance{name: "Pinned", type: "_pin._tcp", domain: "local", interface_index: 0}
+
+      task =
+        Task.async(fn ->
+          Zeroconf.browse_services(
+            {:via, SlowViaRegistry, {:agent, agent}},
+            "_pin._tcp",
+            into: test_pid,
+            timeout: 500
+          )
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, token, _}}, 500
+
+      # Reassign :via name to server2 BEFORE server1 replies with provisional handoff
+      :ok = Agent.update(agent, fn _ -> server2 end)
+
+      send(server1, {:mock_pending_reply, token, {:handle, :pinned_handle}})
+      assert {:ok, ref} = Task.await(task, 500)
+
+      # Provisional handoff must be acked on server1 (not sent to server2)
+      wait_until(fn ->
+        s1 = :sys.get_state(server1)
+        s1.provisional_handoffs == %{} and s1.provisional_monitors == %{}
+      end)
+
+      send(server1, {:mock_event, :pinned_handle, {:service_added, inst}})
+      assert_receive {^ref, {:service_added, ^inst}}, 200
+      assert :ok = Server.cancel(server1, ref)
+
+      s1_end = :sys.get_state(server1)
+      assert s1_end.registry.refs == %{}
+      assert s1_end.handle_meta == %{}
+
+      s2_end = :sys.get_state(server2)
+      assert s2_end.registry.refs == %{}
+      assert s2_end.backend_state.next_id == 1
+    end
   end
 
   defp wait_until(pred, attempts \\ 50)

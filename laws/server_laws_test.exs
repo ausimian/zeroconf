@@ -1026,6 +1026,7 @@ defmodule Zeroconf.ServerLawsTest do
     postlude "postlude/server"
 
     cutoff &:erlang.monotonic_time/1
+    cutoff &Server.resolve_server_within/2
 
     dynamic &ServerLawBackend.init/1
     dynamic &ServerLawBackend.register_service/2

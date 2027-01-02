@@ -2088,13 +2088,21 @@ defmodule Zeroconf.StreamTest do
     end
 
     defmodule SlowVia do
+      def whereis_name({:latch, notify_pid}) do
+        send(notify_pid, {:via_lookup_pid, self()})
+
+        receive do
+          :never_released -> :undefined
+        end
+      end
+
       def whereis_name({pid, delay_ms}) do
         Process.sleep(delay_ms)
         pid
       end
     end
 
-    test "slow :via server lookup exceeding stream timeout halts cleanly without opening a backend watch" do
+    test "slow or indefinitely blocked :via server lookup exceeding stream timeout halts cleanly without opening a backend watch" do
       server = start_server()
 
       assert [] ==
@@ -2102,6 +2110,21 @@ defmodule Zeroconf.StreamTest do
                |> Enum.to_list()
 
       refute_receive {:mock_backend, {:browse_services, "_via._tcp", _}}, 30
+
+      # Indefinitely blocked :via lookup (waiting on an unreleased latch) halts promptly at timeout
+      t0 = System.monotonic_time(:millisecond)
+
+      assert [] ==
+               ZStream.browse_services({:via, SlowVia, {:latch, self()}}, "_latch._tcp",
+                 timeout: 40
+               )
+               |> Enum.to_list()
+
+      elapsed = System.monotonic_time(:millisecond) - t0
+      assert elapsed < 200
+      assert_receive {:via_lookup_pid, lookup_pid}, 100
+      refute Process.alive?(lookup_pid)
+      refute_receive {:mock_backend, {:browse_services, "_latch._tcp", _}}, 30
       assert_clean_server!(server)
     end
 

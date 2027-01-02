@@ -423,6 +423,95 @@ defmodule Zeroconf.Server do
     call_with_pending_timeout(server, {:reconfirm_record, record}, call_timeout)
   end
 
+  @doc false
+  @spec resolve_server_within(GenServer.server(), deadline()) ::
+          {:ok, pid()} | :not_found | :timeout
+  def resolve_server_within(pid, _deadline) when is_pid(pid), do: {:ok, pid}
+
+  def resolve_server_within(name, _deadline) when is_atom(name) do
+    case Process.whereis(name) do
+      pid when is_pid(pid) -> {:ok, pid}
+      nil -> :not_found
+    end
+  end
+
+  def resolve_server_within(server, :infinity) do
+    case GenServer.whereis(server) do
+      pid when is_pid(pid) -> {:ok, pid}
+      _other -> :not_found
+    end
+  end
+
+  def resolve_server_within(server, deadline) do
+    if deadline_expired?(deadline) do
+      :timeout
+    else
+      resolve_named_within(server, deadline)
+    end
+  end
+
+  defp resolve_named_within(server, deadline) do
+    parent = self()
+    tag = make_ref()
+
+    {pid, mon_ref} =
+      :erlang.spawn_monitor(fn ->
+        result =
+          case GenServer.whereis(server) do
+            found when is_pid(found) -> {:ok, found}
+            _other -> :not_found
+          end
+
+        Kernel.send(parent, {tag, result})
+      end)
+
+    await_server_lookup(pid, mon_ref, tag, deadline)
+  end
+
+  defp await_server_lookup(pid, mon_ref, tag, deadline) do
+    remaining = tight_gen_call_timeout_for_deadline(deadline)
+
+    receive do
+      {^tag, result} ->
+        Process.demonitor(mon_ref, [:flush])
+        if deadline_expired?(deadline), do: :timeout, else: result
+
+      {:DOWN, ^mon_ref, :process, ^pid, _reason} ->
+        drain_lookup_result(tag, deadline)
+    after
+      remaining ->
+        if deadline_expired?(deadline) do
+          stop_lookup_process(pid, mon_ref, tag)
+          :timeout
+        else
+          await_server_lookup(pid, mon_ref, tag, deadline)
+        end
+    end
+  end
+
+  defp drain_lookup_result(tag, deadline) do
+    receive do
+      {^tag, result} ->
+        if deadline_expired?(deadline), do: :timeout, else: result
+    after
+      0 -> :not_found
+    end
+  end
+
+  defp stop_lookup_process(pid, mon_ref, tag) do
+    :erlang.exit(pid, :kill)
+
+    receive do
+      {:DOWN, ^mon_ref, :process, ^pid, _reason} -> :ok
+    end
+
+    receive do
+      {^tag, _result} -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
   defp call_discovery(server, request, :infinity, call_timeout) do
     call_with_pending_timeout(server, request, call_timeout)
   end
@@ -478,12 +567,30 @@ defmodule Zeroconf.Server do
   end
 
   defp call_with_tight_discovery_deadline(server, request, deadline) do
-    call_with_deadline_timeout(
-      server,
-      request,
-      deadline,
-      tight_gen_call_timeout_for_deadline(deadline)
-    )
+    case resolve_server_within(server, deadline) do
+      {:ok, pid} ->
+        cond do
+          node(pid) == node() and not Process.alive?(pid) ->
+            :erlang.exit({:noproc, {GenServer, :call, [server, request, 0]}})
+
+          deadline_expired?(deadline) ->
+            {:error, Error.new(:timeout, request_op(request))}
+
+          true ->
+            call_with_deadline_timeout(
+              pid,
+              request,
+              deadline,
+              tight_gen_call_timeout_for_deadline(deadline)
+            )
+        end
+
+      :not_found ->
+        :erlang.exit({:noproc, {GenServer, :call, [server, request, 0]}})
+
+      :timeout ->
+        {:error, Error.new(:timeout, request_op(request))}
+    end
   end
 
   defp call_with_deadline_timeout(server, request, deadline, gen_timeout) do

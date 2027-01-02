@@ -394,16 +394,20 @@ defmodule Zeroconf.Stream do
 
   defp start_watch(server, timeout, on_error, start_fun) do
     deadline = deadline_for(timeout)
+    server_deadline = server_deadline_for(deadline)
 
-    case GenServer.whereis(server) do
-      target when is_pid(target) ->
+    case Server.resolve_server_within(server, server_deadline) do
+      {:ok, target} ->
         if deadline_expired?(deadline) do
           :halted
         else
-          start_watch_on_target(target, deadline, on_error, start_fun)
+          start_watch_on_target(target, deadline, server_deadline, on_error, start_fun)
         end
 
-      _not_running ->
+      :timeout ->
+        :halted
+
+      :not_found ->
         if deadline_expired?(deadline) do
           :halted
         else
@@ -412,8 +416,7 @@ defmodule Zeroconf.Stream do
     end
   end
 
-  defp start_watch_on_target(target, deadline, on_error, start_fun) do
-    server_deadline = server_deadline_for(deadline)
+  defp start_watch_on_target(target, deadline, server_deadline, on_error, start_fun) do
     stream_tag = make_ref()
     {relay_pid, relay_mon} = spawn_relay(self(), target, stream_tag, deadline)
 
