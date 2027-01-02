@@ -598,5 +598,51 @@ defmodule Zeroconf.StreamTest do
         50 -> :ok
       end
     end
+
+    @tag :capture_log
+    test "delivers final results before server disconnect without loss for resolve_host and query_record" do
+      Process.flag(:trap_exit, true)
+      ip = {192, 168, 1, 95}
+      rec = %Record{name: "final.local", type: :txt, rdata: <<3, "f=1">>}
+      disconnect_err = Error.new(:disconnected, :eof)
+
+      for _ <- 1..30 do
+        server = start_server()
+
+        task =
+          Task.async(fn ->
+            ZStream.resolve_host(server, "final.local", timeout: 5_000) |> Enum.to_list()
+          end)
+
+        assert_receive {:mock_backend, {:handle_allocated, :watch_host, id, _, _}}
+
+        send(
+          server,
+          {:mock_stop, {:shutdown, disconnect_err}, [{:event, id, {:address_added, ip, 0}}]}
+        )
+
+        assert [^ip] = Task.await(task, 1_000)
+        assert_receive {:EXIT, ^server, {:shutdown, ^disconnect_err}}
+      end
+
+      for _ <- 1..30 do
+        server = start_server()
+
+        task =
+          Task.async(fn ->
+            ZStream.query_record(server, "final.local", :txt, timeout: 5_000) |> Enum.to_list()
+          end)
+
+        assert_receive {:mock_backend, {:handle_allocated, :watch_record, id, _, _, _}}
+
+        send(
+          server,
+          {:mock_stop, {:shutdown, disconnect_err}, [{:event, id, {:record_added, rec}}]}
+        )
+
+        assert [^rec] = Task.await(task, 1_000)
+        assert_receive {:EXIT, ^server, {:shutdown, ^disconnect_err}}
+      end
+    end
   end
 end

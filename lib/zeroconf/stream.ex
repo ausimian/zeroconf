@@ -157,23 +157,22 @@ defmodule Zeroconf.Stream do
   # Resolve `server` once to a concrete PID (`target`) so monitor creation,
   # watch registration, and final cancellation all target the exact same server
   # incarnation across supervisor restarts. A per-enumeration relay owns the
-  # watch so cleanup can stop message delivery synchronously even while `target`
-  # is busy or suspended.
+  # watch and monitors both the enumerator and `target`, preserving FIFO
+  # delivery of final events before server disconnect while allowing cleanup to
+  # stop forwarding synchronously even if `target` is busy or suspended.
   defp start_watch(server, timeout, start_fun) do
     case GenServer.whereis(server) do
       target when is_pid(target) ->
         deadline = deadline_for(timeout)
         server_deadline = server_deadline_for(deadline, timeout)
-        target_mon = Process.monitor(target)
         stream_tag = make_ref()
-        {relay_pid, relay_mon} = spawn_relay(self(), stream_tag)
+        {relay_pid, relay_mon} = spawn_relay(self(), target, stream_tag)
 
         case start_watch_safe(target, relay_pid, server_deadline, start_fun) do
           {:ok, ref} ->
             %{
               target: target,
               ref: ref,
-              target_mon: target_mon,
               relay_pid: relay_pid,
               relay_mon: relay_mon,
               stream_tag: stream_tag,
@@ -182,13 +181,11 @@ defmodule Zeroconf.Stream do
             }
 
           {:invalid_option, %Error{} = err} ->
-            Process.demonitor(target_mon, [:flush])
             stop_relay(relay_pid, relay_mon)
             flush_stream(stream_tag)
             raise err
 
           :error ->
-            Process.demonitor(target_mon, [:flush])
             stop_relay(relay_pid, relay_mon)
             flush_stream(stream_tag)
             :halted
@@ -226,7 +223,6 @@ defmodule Zeroconf.Stream do
   defp next_address(
          %{
            ref: ref,
-           target_mon: target_mon,
            relay_mon: relay_mon,
            stream_tag: stream_tag,
            deadline: deadline,
@@ -256,11 +252,8 @@ defmodule Zeroconf.Stream do
       {^stream_tag, ^ref, {:error, _err}} ->
         {:halt, state}
 
-      {:DOWN, ^target_mon, :process, _pid, _reason} ->
-        {:halt, %{state | target: nil}}
-
       {:DOWN, ^relay_mon, :process, _pid, _reason} ->
-        {:halt, %{state | relay_pid: nil, relay_mon: nil}}
+        {:halt, %{state | target: nil, relay_pid: nil, relay_mon: nil}}
     after
       remaining ->
         {:halt, state}
@@ -272,7 +265,6 @@ defmodule Zeroconf.Stream do
   defp next_record(
          %{
            ref: ref,
-           target_mon: target_mon,
            relay_mon: relay_mon,
            stream_tag: stream_tag,
            deadline: deadline,
@@ -303,11 +295,8 @@ defmodule Zeroconf.Stream do
       {^stream_tag, ^ref, {:error, _err}} ->
         {:halt, state}
 
-      {:DOWN, ^target_mon, :process, _pid, _reason} ->
-        {:halt, %{state | target: nil}}
-
       {:DOWN, ^relay_mon, :process, _pid, _reason} ->
-        {:halt, %{state | relay_pid: nil, relay_mon: nil}}
+        {:halt, %{state | target: nil, relay_pid: nil, relay_mon: nil}}
     after
       remaining ->
         {:halt, state}
@@ -319,12 +308,10 @@ defmodule Zeroconf.Stream do
   defp cleanup_watch(%{
          target: target,
          ref: ref,
-         target_mon: target_mon,
          relay_pid: relay_pid,
          relay_mon: relay_mon,
          stream_tag: stream_tag
        }) do
-    Process.demonitor(target_mon, [:flush])
     stop_relay(relay_pid, relay_mon)
 
     if target != nil do
@@ -334,20 +321,24 @@ defmodule Zeroconf.Stream do
     flush_stream(stream_tag)
   end
 
-  defp spawn_relay(enumerator, stream_tag) do
+  defp spawn_relay(enumerator, target, stream_tag) do
     spawn_monitor(fn ->
       enum_mon = Process.monitor(enumerator)
-      relay_loop(enumerator, enum_mon, stream_tag)
+      target_mon = Process.monitor(target)
+      relay_loop(enumerator, enum_mon, target_mon, stream_tag)
     end)
   end
 
-  defp relay_loop(enumerator, enum_mon, stream_tag) do
+  defp relay_loop(enumerator, enum_mon, target_mon, stream_tag) do
     receive do
       {:zeroconf, ref, event} ->
         send(enumerator, {stream_tag, ref, event})
-        relay_loop(enumerator, enum_mon, stream_tag)
+        relay_loop(enumerator, enum_mon, target_mon, stream_tag)
 
       {:DOWN, ^enum_mon, :process, ^enumerator, _reason} ->
+        :ok
+
+      {:DOWN, ^target_mon, :process, _target, _reason} ->
         :ok
     end
   end
