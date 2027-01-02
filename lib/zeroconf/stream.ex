@@ -192,6 +192,8 @@ defmodule Zeroconf.Stream do
 
         case result do
           {:ok, ref} ->
+            send(relay_pid, {stream_tag, ref})
+
             %{
               target: target,
               ref: ref,
@@ -375,28 +377,47 @@ defmodule Zeroconf.Stream do
     spawn_monitor(fn ->
       enum_mon = Process.monitor(enumerator)
       target_mon = Process.monitor(target)
-      relay_loop(enumerator, enum_mon, target_mon, stream_tag, deadline)
+      relay_await_ref(enumerator, enum_mon, target_mon, stream_tag, deadline)
     end)
   end
 
-  defp relay_loop(enumerator, enum_mon, target_mon, stream_tag, deadline) do
+  defp relay_await_ref(enumerator, enum_mon, target_mon, stream_tag, deadline) do
     case remaining_ms(deadline) do
       0 ->
         :ok
 
       remaining ->
-        relay_receive(enumerator, enum_mon, target_mon, stream_tag, deadline, remaining)
+        receive do
+          {^stream_tag, ref} ->
+            relay_loop(enumerator, enum_mon, target_mon, stream_tag, ref, deadline)
+
+          {:DOWN, ^enum_mon, :process, ^enumerator, _reason} ->
+            :ok
+        after
+          remaining ->
+            :ok
+        end
     end
   end
 
-  defp relay_receive(enumerator, enum_mon, target_mon, stream_tag, deadline, remaining) do
+  defp relay_loop(enumerator, enum_mon, target_mon, stream_tag, ref, deadline) do
+    case remaining_ms(deadline) do
+      0 ->
+        :ok
+
+      remaining ->
+        relay_receive(enumerator, enum_mon, target_mon, stream_tag, ref, deadline, remaining)
+    end
+  end
+
+  defp relay_receive(enumerator, enum_mon, target_mon, stream_tag, ref, deadline, remaining) do
     receive do
-      {:zeroconf, ref, event} ->
+      {^ref, event} ->
         if deadline_expired?(deadline) do
           :ok
         else
           send(enumerator, {stream_tag, ref, event})
-          relay_loop(enumerator, enum_mon, target_mon, stream_tag, deadline)
+          relay_loop(enumerator, enum_mon, target_mon, stream_tag, ref, deadline)
         end
 
       {:DOWN, ^enum_mon, :process, ^enumerator, _reason} ->

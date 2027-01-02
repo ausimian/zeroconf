@@ -1777,12 +1777,12 @@ defmodule Zeroconf.Server do
          payload
        ) do
     if map_size(handoffs) == 0 do
-      Kernel.send(owner, {:zeroconf, ref, payload})
+      Kernel.send(owner, {ref, payload})
       state
     else
       case find_provisional_token_by_ref(:maps.keys(handoffs), handoffs, ref) do
         :error ->
-          Kernel.send(owner, {:zeroconf, ref, payload})
+          Kernel.send(owner, {ref, payload})
           state
 
         {:ok, handoff_token, entry} ->
@@ -1795,7 +1795,7 @@ defmodule Zeroconf.Server do
   defp send_buffered_events(_owner, _ref, []), do: :ok
 
   defp send_buffered_events(owner, ref, [payload | rest]) do
-    Kernel.send(owner, {:zeroconf, ref, payload})
+    Kernel.send(owner, {ref, payload})
     send_buffered_events(owner, ref, rest)
   end
 

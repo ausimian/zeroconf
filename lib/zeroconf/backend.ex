@@ -4,7 +4,7 @@ defmodule Zeroconf.Backend do
   (`Zeroconf.Server`).
 
   `Zeroconf.Server` owns process monitoring, unified handle `ref` mapping,
-  cancellation idempotency, and `{:zeroconf, ref, event}` delivery, so backend
+  cancellation idempotency, and `{ref, event}` delivery, so backend
   implementations handle only daemon-specific IPC and return structured events
   from `c:handle_info/2`.
   """
@@ -59,7 +59,7 @@ defmodule Zeroconf.Backend do
   @typedoc "Error returned by publishing callbacks; `:collision` indicates a name/record conflict."
   @type publish_error :: :collision | Error.t()
 
-  @typedoc "Event payloads routed to the owning process as `{:zeroconf, ref, event}`."
+  @typedoc "Event payloads routed to the owning process as `{ref, event}`."
   @type event ::
           {:service_added, Instance.t()}
           | {:service_removed, Instance.t()}
@@ -103,14 +103,14 @@ defmodule Zeroconf.Backend do
   Event emitted by `c:handle_info/2` for active handles or pending requests.
 
     * `{:event, handle, event}` — non-terminal event delivered to the owning
-      process as `{:zeroconf, ref, event}` while keeping `handle` active and
+      process as `{ref, event}` while keeping `handle` active and
       usable. Use `{:event, handle, {:error, %Zeroconf.Error{}}}` for
       recoverable errors (for example an asynchronous `update_record` rejection
       that leaves the underlying registration handle alive).
     * `{:terminal_event, handle, event}` — final event for a handle that the
       backend or daemon has permanently retired (for example a late name
       collision or a failed browse/watch). `Zeroconf.Server` delivers
-      `{:zeroconf, ref, event}` at most once to the owner, removes `ref` from
+      `{ref, event}` at most once to the owner, removes `ref` from
       `Zeroconf.Machine.Registry`, demonitors the owner when its last handle
       retires (keeping the monitor while other handles remain live), and drops
       any subsequent `{:event, handle, _}` or `{:terminal_event, handle, _}`

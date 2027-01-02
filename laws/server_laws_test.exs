@@ -374,7 +374,7 @@ defmodule Zeroconf.ServerLawReachClient do
     :ok = ServerLawBackend.emit(server, 1, {:service_added, @inst})
 
     receive do
-      {:zeroconf, ^ref, {:service_added, %Instance{name: "Web"}}} -> :ok
+      {^ref, {:service_added, %Instance{name: "Web"}}} -> :ok
     end
 
     # 5. Cancel returns :ok; second cancel returns {:error, :not_found}
@@ -388,7 +388,7 @@ defmodule Zeroconf.ServerLawReachClient do
 
     outcome =
       receive do
-        {:zeroconf, ^ref, _unexpected} -> :failed
+        {^ref, _unexpected} -> :failed
       after
         0 -> :ok
       end
@@ -449,7 +449,7 @@ defmodule Zeroconf.ServerLawOwnerClient do
         # Erlang preserves point-to-point FIFO ordering from Server to this
         # owner, so any event sent before handle_call({:cancel, ref}) is already
         # queued ahead of the :ok reply. Draining here guarantees any later
-        # {:zeroconf, ^ref, _} is a post-cancel routing violation.
+        # {^ref, _} is a post-cancel routing violation.
         drain_active(ref, state.cancelled_ref)
         {:error, :not_found} = Server.cancel(state.server, ref, :infinity)
         {:ok, %{state | phase: :post_cancel, active_ref: nil, cancelled_ref: ref}}
@@ -469,7 +469,7 @@ defmodule Zeroconf.ServerLawOwnerClient do
 
   defp assert_no_post_cancel(cancelled_ref) do
     receive do
-      {:zeroconf, ref, payload} ->
+      {ref, payload} when is_reference(ref) ->
         if ref === cancelled_ref do
           :erlang.error({:post_cancel_delivery, ref, payload})
         else
@@ -482,10 +482,10 @@ defmodule Zeroconf.ServerLawOwnerClient do
 
   defp drain_active(active_ref, cancelled_ref) do
     receive do
-      {:zeroconf, ref, {:service_added, %Instance{}}} when ref === active_ref ->
+      {ref, {:service_added, %Instance{}}} when ref === active_ref ->
         drain_active(active_ref, cancelled_ref)
 
-      {:zeroconf, ref, payload} ->
+      {ref, payload} when is_reference(ref) ->
         if ref === cancelled_ref do
           :erlang.error({:post_cancel_delivery, ref, payload})
         else
@@ -551,10 +551,10 @@ defmodule Zeroconf.ServerLawSharedOwnerClient do
 
   defp drain_messages(r1, r2, cancelled) do
     receive do
-      {:zeroconf, ref, {:service_added, %Instance{}}} when ref === r1 or ref === r2 ->
+      {ref, {:service_added, %Instance{}}} when ref === r1 or ref === r2 ->
         drain_messages(r1, r2, cancelled)
 
-      {:zeroconf, ref, payload} ->
+      {ref, payload} when is_reference(ref) ->
         if mem?(cancelled, ref) do
           :erlang.error({:post_cancel_delivery, ref, payload})
         else
@@ -638,10 +638,10 @@ defmodule Zeroconf.ServerLawAllOpsClient do
 
   defp drain_active(active_ref) do
     receive do
-      {:zeroconf, ref, {:service_added, %Instance{}}} when ref === active_ref ->
+      {ref, {:service_added, %Instance{}}} when ref === active_ref ->
         drain_active(active_ref)
 
-      {:zeroconf, ref, payload} ->
+      {ref, payload} when is_reference(ref) ->
         :erlang.error({:unexpected_zeroconf_event, ref, payload})
     after
       0 -> :ok
@@ -650,7 +650,7 @@ defmodule Zeroconf.ServerLawAllOpsClient do
 
   defp assert_no_post_cancel(cancelled_ref) do
     receive do
-      {:zeroconf, ref, payload} ->
+      {ref, payload} when is_reference(ref) ->
         if ref === cancelled_ref do
           :erlang.error({:post_cancel_delivery, ref, payload})
         else
@@ -824,28 +824,28 @@ defmodule Zeroconf.ServerLawTerminalOwnerClient do
 
   defp drain_messages(r1, r2, done_refs) do
     receive do
-      {:zeroconf, ref, {:error, %Error{detail: :terminal}}} ->
+      {ref, {:error, %Error{detail: :terminal}}} when is_reference(ref) ->
         if mem?(done_refs, ref) do
           :erlang.error({:duplicate_or_post_terminal_delivery, ref})
         else
           drain_messages(r1, r2, [ref | done_refs])
         end
 
-      {:zeroconf, ref, {:error, %Error{detail: :recoverable}}} when ref === r1 or ref === r2 ->
+      {ref, {:error, %Error{detail: :recoverable}}} when ref === r1 or ref === r2 ->
         if mem?(done_refs, ref) do
           :erlang.error({:post_terminal_delivery, ref, :recoverable})
         else
           drain_messages(r1, r2, done_refs)
         end
 
-      {:zeroconf, ref, {:service_added, %Instance{}}} when ref === r1 or ref === r2 ->
+      {ref, {:service_added, %Instance{}}} when ref === r1 or ref === r2 ->
         if mem?(done_refs, ref) do
           :erlang.error({:post_terminal_delivery, ref, :service_added})
         else
           drain_messages(r1, r2, done_refs)
         end
 
-      {:zeroconf, ref, payload} ->
+      {ref, payload} when is_reference(ref) ->
         :erlang.error({:unexpected_zeroconf_event, ref, payload})
     after
       0 -> done_refs
@@ -1120,7 +1120,7 @@ defmodule Zeroconf.ServerLawsTest do
     # interleaving of partial cancel (:keep_monitor) + crash (:DOWN),
     # full cancel (:demonitor) + crash (:DOWN race), and immediate crash.
     # Proves backend.cancel/2 is called at most once per handle (exact count == 2),
-    # zero post-cancel {:zeroconf, ref, _} messages are routed, and zero refs or
+    # zero post-cancel {ref, _} messages are routed, and zero refs or
     # monitors leak.
     server_law server_shared_owner_cancel_and_down_race,
       servers: [
@@ -1171,7 +1171,7 @@ defmodule Zeroconf.ServerLawsTest do
     # Proves across every interleaving:
     #   - no leaked refs or monitors after all owners exit or cancel
     #   - backend.cancel/2 invoked at most once per handle (exact match to registered)
-    #   - no {:zeroconf, ref, ...} routed after cancel/2 returns :ok
+    #   - no {ref, ...} routed after cancel/2 returns :ok
     #   - unknown or already-cancelled cancel/2 returns {:error, :not_found}
     server_law server_concurrent_owners_interleavings_and_cleanup,
       servers: [

@@ -222,19 +222,19 @@ called.
 ```elixir
 {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", domain: "local", interface_index: 0, owner: self())
 # Messages delivered to owner:
-#   {:zeroconf, ref, {:service_added, %Zeroconf.Instance{}}}
-#   {:zeroconf, ref, {:service_removed, %Zeroconf.Instance{}}}
-#   {:zeroconf, ref, :all_for_now}
-#   {:zeroconf, ref, {:error, %Zeroconf.Error{}}}
+#   {ref, {:service_added, %Zeroconf.Instance{}}}
+#   {ref, {:service_removed, %Zeroconf.Instance{}}}
+#   {ref, :all_for_now}
+#   {ref, {:error, %Zeroconf.Error{}}}
 
 {:ok, ref} = Zeroconf.browse_service_types(zc, domain: "local", interface_index: 0, owner: self())
-#   {:zeroconf, ref, {:service_type_added | :service_type_removed, type, domain, interface_index}}
+#   {ref, {:service_type_added | :service_type_removed, type, domain, interface_index}}
 
 {:ok, ref} = Zeroconf.browse_domains(zc, type: :browse | :register, interface_index: 0, owner: self())
-#   {:zeroconf, ref, {:domain_added | :domain_removed, domain, interface_index}}
+#   {ref, {:domain_added | :domain_removed, domain, interface_index}}
 
 {:ok, ref} = Zeroconf.watch_record(zc, "myalias.local", :txt, interface_index: 0, owner: self())
-#   {:zeroconf, ref, {:record_added | :record_removed, %Zeroconf.Record{}}}
+#   {ref, {:record_added | :record_removed, %Zeroconf.Record{}}}
 ```
 
 ### Resolution & Querying (Stream-Backed)
