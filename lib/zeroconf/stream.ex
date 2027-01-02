@@ -393,54 +393,71 @@ defmodule Zeroconf.Stream do
   defp start_watch(_server, 0, _on_error, _start_fun), do: :halted
 
   defp start_watch(server, timeout, on_error, start_fun) do
+    deadline = deadline_for(timeout)
+
     case GenServer.whereis(server) do
       target when is_pid(target) ->
-        deadline = deadline_for(timeout)
-        server_deadline = server_deadline_for(deadline)
-        stream_tag = make_ref()
-        {relay_pid, relay_mon} = spawn_relay(self(), target, stream_tag, deadline)
-
-        result =
-          try do
-            start_watch_safe(target, relay_pid, server_deadline, start_fun)
-          rescue
-            err ->
-              stop_relay(relay_pid, relay_mon)
-              flush_stream(stream_tag)
-              reraise err, __STACKTRACE__
-          end
-
-        case result do
-          {:ok, ref} ->
-            send(relay_pid, {stream_tag, ref})
-
-            %{
-              target: target,
-              ref: ref,
-              relay_pid: relay_pid,
-              relay_mon: relay_mon,
-              stream_tag: stream_tag,
-              deadline: deadline,
-              seen: MapSet.new()
-            }
-
-          {:error, %Error{} = err} ->
-            stop_relay(relay_pid, relay_mon)
-            flush_stream(stream_tag)
-            handle_start_error(err, on_error, deadline)
+        if deadline_expired?(deadline) do
+          :halted
+        else
+          start_watch_on_target(target, deadline, on_error, start_fun)
         end
 
       _not_running ->
-        handle_start_error(Error.new(:disconnected, :noproc), on_error, :infinity)
+        if deadline_expired?(deadline) do
+          :halted
+        else
+          handle_start_error(Error.new(:disconnected, :noproc), on_error, deadline)
+        end
+    end
+  end
+
+  defp start_watch_on_target(target, deadline, on_error, start_fun) do
+    server_deadline = server_deadline_for(deadline)
+    stream_tag = make_ref()
+    {relay_pid, relay_mon} = spawn_relay(self(), target, stream_tag, deadline)
+
+    result =
+      try do
+        start_watch_safe(target, relay_pid, server_deadline, start_fun)
+      rescue
+        err ->
+          stop_relay(relay_pid, relay_mon)
+          flush_stream(stream_tag)
+          reraise err, __STACKTRACE__
+      end
+
+    case result do
+      {:ok, ref} ->
+        send(relay_pid, {stream_tag, ref})
+
+        %{
+          target: target,
+          ref: ref,
+          relay_pid: relay_pid,
+          relay_mon: relay_mon,
+          stream_tag: stream_tag,
+          deadline: deadline,
+          seen: MapSet.new()
+        }
+
+      {:error, %Error{} = err} ->
+        stop_relay(relay_pid, relay_mon)
+        flush_stream(stream_tag)
+        handle_start_error(err, on_error, deadline)
     end
   end
 
   defp handle_start_error(%Error{reason: :invalid_option} = err, _on_error, _deadline),
     do: raise(err)
 
-  defp handle_start_error(%Error{reason: :timeout}, :raise, deadline)
-       when deadline != :infinity,
-       do: :halted
+  defp handle_start_error(%Error{reason: :timeout} = err, :raise, deadline) do
+    if deadline_expired?(deadline) do
+      :halted
+    else
+      raise err
+    end
+  end
 
   defp handle_start_error(%Error{} = err, :raise, _deadline), do: raise(err)
   defp handle_start_error(%Error{}, :halt, _deadline), do: :halted

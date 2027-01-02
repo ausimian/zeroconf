@@ -429,13 +429,13 @@ defmodule Zeroconf.Server do
 
   defp call_discovery(server, request, 0, _call_timeout) do
     deadline = {:monotonic, :erlang.monotonic_time(:millisecond), false}
-    call_with_deadline(server, request, deadline)
+    call_with_tight_discovery_deadline(server, request, deadline)
   end
 
   defp call_discovery(server, request, ms, _call_timeout)
        when is_integer(ms) and ms > 0 and ms <= @max_timeout do
     deadline = {:monotonic, :erlang.monotonic_time(:millisecond) + ms, false}
-    call_with_deadline(server, request, deadline)
+    call_with_tight_discovery_deadline(server, request, deadline)
   end
 
   defp call_with_pending_timeout(server, request, :infinity) do
@@ -469,8 +469,25 @@ defmodule Zeroconf.Server do
   end
 
   defp call_with_deadline(server, request, deadline) do
+    call_with_deadline_timeout(
+      server,
+      request,
+      deadline,
+      gen_call_timeout_for_deadline(deadline)
+    )
+  end
+
+  defp call_with_tight_discovery_deadline(server, request, deadline) do
+    call_with_deadline_timeout(
+      server,
+      request,
+      deadline,
+      tight_gen_call_timeout_for_deadline(deadline)
+    )
+  end
+
+  defp call_with_deadline_timeout(server, request, deadline, gen_timeout) do
     call_token = make_ref()
-    gen_timeout = gen_call_timeout_for_deadline(deadline)
 
     try do
       case GenServer.call(
@@ -1673,7 +1690,7 @@ defmodule Zeroconf.Server do
     next_state =
       case Registry.lookup_by_backend_ref(state.registry, backend_ref) do
         {:ok, %{ref: ref, owner: owner}} ->
-          handle_backend_event(state, ref, owner, payload)
+          handle_backend_event(state, ref, owner, backend_ref, payload, batch_retired)
 
         :error ->
           state
@@ -2027,12 +2044,12 @@ defmodule Zeroconf.Server do
     {handoff_token, next_state}
   end
 
-  defp handle_backend_event(state, ref, owner, payload) do
+  defp handle_backend_event(state, ref, owner, backend_ref, payload, batch_retired) do
     case Map.fetch(state.handle_meta, ref) do
       {:ok, %{deadline: deadline, suppress_batch_markers?: suppress?}} ->
         cond do
           handle_deadline_expired?(deadline) ->
-            expire_handle(state, ref)
+            expire_backend_event_handle(state, ref, owner, backend_ref, batch_retired)
 
           suppress? and batch_marker?(payload) ->
             state
@@ -2043,6 +2060,14 @@ defmodule Zeroconf.Server do
 
       :error ->
         route_or_buffer_event(state, ref, owner, payload)
+    end
+  end
+
+  defp expire_backend_event_handle(state, ref, owner, backend_ref, batch_retired) do
+    if Map.has_key?(batch_retired, backend_ref) do
+      retire_terminal_handle(state, ref, owner, :timeout)
+    else
+      expire_handle(state, ref)
     end
   end
 

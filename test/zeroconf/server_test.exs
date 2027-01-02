@@ -2857,6 +2857,71 @@ defmodule Zeroconf.ServerTest do
       assert state_end.registry.monitors == %{}
       assert state_end.handle_meta == %{}
     end
+
+    test "skips backend.cancel/2 when post-expiry event shares a batch with {:terminal_event, handle, _}" do
+      server = start_server()
+      err = Error.new(:daemon_error, :retired_in_batch)
+
+      assert {:ok, ref} = Server.browse_services(server, "_http._tcp", timeout: 40)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id}}
+
+      :sys.suspend(server)
+
+      send(
+        server,
+        {:mock_events, [{:event, id, :all_for_now}, {:terminal_event, id, {:error, err}}]}
+      )
+
+      Process.sleep(80)
+      :sys.resume(server)
+
+      assert_receive {^ref, :timeout}, 500
+      refute_receive {:mock_backend, {:backend_cancel, ^id, _}}, 50
+      refute_receive {^ref, {:error, _}}, 50
+      refute_receive {^ref, :timeout}, 50
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+      assert state.handle_meta == %{}
+      assert state.backend_state.cancel_counts == %{}
+    end
+
+    test "suspended server bounds finite and zero-timeout message-mode discovery setup without grace delay or handle leaks" do
+      server = start_server()
+      :sys.suspend(server)
+
+      t0 = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+               Zeroconf.browse_services(server, "_http._tcp", into: self(), timeout: 40)
+
+      elapsed_finite = System.monotonic_time(:millisecond) - t0
+      assert elapsed_finite < 500
+
+      t1 = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+               Zeroconf.browse_services(server, "_http._tcp", into: self(), timeout: 0)
+
+      elapsed_zero = System.monotonic_time(:millisecond) - t1
+      assert elapsed_zero < 200
+
+      :sys.resume(server)
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.monitors == %{}
+      assert state.handle_meta == %{}
+      assert state.pending == %{}
+      assert state.pending_monitors == %{}
+      assert state.provisional_handoffs == %{}
+      assert state.provisional_monitors == %{}
+      assert MapSet.size(state.backend_state.active) == 0
+
+      refute_receive {:mock_backend, {:browse_services, _, _}}, 30
+      refute_event(30)
+    end
   end
 
   defp wait_until(pred, attempts \\ 50)

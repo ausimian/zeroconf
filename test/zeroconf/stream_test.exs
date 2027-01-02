@@ -2086,5 +2086,39 @@ defmodule Zeroconf.StreamTest do
       assert_clean_server!(susp_server)
       refute_receive {:mock_backend, {:browse_services, "_suspended._tcp", _}}, 30
     end
+
+    defmodule SlowVia do
+      def whereis_name({pid, delay_ms}) do
+        Process.sleep(delay_ms)
+        pid
+      end
+    end
+
+    test "slow :via server lookup exceeding stream timeout halts cleanly without opening a backend watch" do
+      server = start_server()
+
+      assert [] ==
+               ZStream.browse_services({:via, SlowVia, {server, 80}}, "_via._tcp", timeout: 30)
+               |> Enum.to_list()
+
+      refute_receive {:mock_backend, {:browse_services, "_via._tcp", _}}, 30
+      assert_clean_server!(server)
+    end
+
+    test "premature backend :timeout error before stream deadline raises %Zeroconf.Error{}" do
+      premature_err = Error.new(:timeout, :daemon_busy)
+      server = start_server(browse_services_error: premature_err)
+
+      t0 = System.monotonic_time(:millisecond)
+
+      raised =
+        assert_raise Error, fn ->
+          ZStream.browse_services(server, "_http._tcp", timeout: 3_000) |> Enum.to_list()
+        end
+
+      assert System.monotonic_time(:millisecond) - t0 < 500
+      assert raised == premature_err
+      assert_clean_server!(server)
+    end
   end
 end
