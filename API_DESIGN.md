@@ -323,7 +323,9 @@ continuous discovery watch):
    `{:ok, ref}` or `{:error, %Zeroconf.Error{}}`. With `timeout: :infinity`
    (the default), the subscription lifetime itself is unbounded, while the
    initial synchronous setup request still uses the server's default `5_000` ms
-   call timeout. With a finite `:timeout`, one monotonic deadline starts at the
+   internal setup budget (plus a `1_000` ms outer `GenServer.call` grace
+   window, so a completely unresponsive server times out after roughly
+   `6_000` ms). With a finite `:timeout`, one monotonic deadline starts at the
    call and covers both setup and active subscription lifetime (never reset by
    arriving events): setup failures (including `timeout: 0` or setup deadline
    expiry) return `{:error, %Zeroconf.Error{}}` without returning a `ref` or
@@ -449,8 +451,9 @@ Stream guarantees:
 ### Failure, Timeout, Ref Validity & Error-Aware Consumption
 
 A `ref` returned by publishing or `into: pid` discovery ceases to be valid
-(causing `cancel/2`, `update_service_txt/3`, and `update_record/4` to return
-`{:error, :not_found}`) when any of the following occurs:
+(causing `cancel/2`, `update_service_txt/3`, and `update_record/4` on a running
+or restarted server to return `{:error, :not_found}`) when any of the following
+occurs:
 
 1. `Zeroconf.cancel(zc, ref)` succeeds (`:ok`).
 2. Its owning process (`:owner` or `:into` `pid`) exits.
@@ -461,10 +464,14 @@ A `ref` returned by publishing or `into: pid` discovery ceases to be valid
 5. The `Zeroconf` server terminates or restarts under supervision (a restarted
    server begins with a fresh registry).
 
+Calling `cancel/2`, `update_service_txt/3`, or `update_record/4` against a
+stopped or unavailable server instead raises an uncaught `:noproc` /
+`GenServer.call` exit.
+
 | Scenario | Continuous stream | `into: pid` discovery | `resolve_host/3` / `query_record/4` | `resolve_service/3` / `resolve_address/3` |
 | --- | --- | --- | --- | --- |
 | Invalid / unknown / duplicate option | Raises `:invalid_option` eagerly | Returns `{:error, %Zeroconf.Error{reason: :invalid_option}}` | Raises `:invalid_option` eagerly | Returns `{:error, %Zeroconf.Error{reason: :invalid_option}}` (malformed IP on `resolve_address/3`: `:invalid_rdata`) |
-| `timeout: 0` | Yields `[]` without opening a watch | Returns `{:error, %Zeroconf.Error{reason: :timeout}}` (no `ref`, no `:timeout` msg) | Yields `[]` without opening a watch | Permits immediate synchronous backend completion; returns `{:error, %Zeroconf.Error{reason: :timeout}}` otherwise |
+| `timeout: 0` | Yields `[]` without opening a watch | Returns `{:error, %Zeroconf.Error{reason: :timeout}}` when the server is available (no `ref`, no `:timeout` msg), or `{:error, %Zeroconf.Error{reason: :disconnected}}` if unavailable | Yields `[]` without opening a watch | Permits immediate synchronous backend completion; returns `{:error, %Zeroconf.Error{reason: :timeout}}` otherwise |
 | Finite `:timeout` expiry | Ends normally (no sentinel) | Cancels watch and sends `{ref, :timeout}` once | Halts with empty or partial results | Metadata/reverse lookup returns `{:error, %Zeroconf.Error{reason: :timeout}}`; `service.addresses` halts |
 | Startup backend error | Raises `%Zeroconf.Error{}` | Returns `{:error, %Zeroconf.Error{}}` | Raises `:invalid_option`; other startup errors halt with `[]` | Returns `{:error, %Zeroconf.Error{}}` |
 | Mid-stream / runtime error | Raises `%Zeroconf.Error{}` | Delivers `{ref, {:error, %Zeroconf.Error{}}}` | Halts with empty or partial results | `service.addresses` halts with empty or partial results |

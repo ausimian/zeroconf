@@ -53,7 +53,7 @@ defmodule Zeroconf do
 
   | Function family | Default delivery | Opt-in / finite bound | Timeout expiry | Operational error / disconnect |
   | --- | --- | --- | --- | --- |
-  | `browse_services/3`, `browse_service_types/2`, `browse_domains/2`, `watch_record/4` | Lazy `Enumerable.t()` of event payloads | `into: pid` for `{:ok, ref}` + `{ref, event}` messages | Default `:infinity` (unbounded subscription; `into: pid` setup still uses a `5_000` ms call timeout). Finite `:timeout` ends stream normally (no sentinel) or retires `ref` and sends one `{ref, :timeout}` in `into: pid` mode. | Stream raises `%Zeroconf.Error{}`; `into: pid` returns `{:error, err}` on startup/exit and delivers `{ref, {:error, err}}` on runtime errors. |
+  | `browse_services/3`, `browse_service_types/2`, `browse_domains/2`, `watch_record/4` | Lazy `Enumerable.t()` of event payloads | `into: pid` for `{:ok, ref}` + `{ref, event}` messages | Default `:infinity` (unbounded subscription; `into: pid` setup uses a `5_000` ms internal setup budget with a `1_000` ms outer call grace window). Finite `:timeout` ends stream normally (no sentinel) or retires `ref` and sends one `{ref, :timeout}` in `into: pid` mode. | Stream raises `%Zeroconf.Error{}`; `into: pid` returns `{:error, err}` on startup/exit and delivers `{ref, {:error, err}}` on runtime errors. |
   | `resolve_service/3` | `{:ok, %Zeroconf.Service{}}` with lazy `addresses` stream | `:timeout` (default `5_000` ms), `:scoped` (default `false`) | Metadata lookup returns `{:error, %Zeroconf.Error{reason: :timeout}}` unless completed immediately; `service.addresses` halts empty/partial without raising. | Metadata lookup returns `{:error, err}` (backend stop fails pending calls with `:disconnected`; unavailable server causes an uncaught `GenServer.call` exit). `service.addresses` raises startup `:invalid_option`, and halts on other startup or any runtime errors/exits. |
   | `resolve_host/3`, `query_record/4` | Lazy deduplicated `Enumerable.t()` | `:timeout` (default `5_000` ms), `:scoped` on `resolve_host/3` | Halts with empty or partial results without raising (`timeout: 0` yields `[]`). | Eager validation and backend startup `:invalid_option` raise `:invalid_option`; other startup failures and all runtime errors or server exits halt without raising. |
   | `resolve_address/3` | `{:ok, hostname}` | `:timeout` (default `5_000` ms) | Returns `{:error, %Zeroconf.Error{reason: :timeout}}` unless completed immediately. | Returns `{:error, err}` (backend stop fails pending calls with `:disconnected`; unavailable server causes an uncaught `GenServer.call` exit). |
@@ -69,8 +69,8 @@ defmodule Zeroconf do
 
   An opaque `ref` returned by publishing or `into: pid` discovery is retired
   (removing ownership tracking and causing subsequent `cancel/2`,
-  `update_service_txt/3`, and `update_record/4` calls to return
-  `{:error, :not_found}`) when any of the following occurs:
+  `update_service_txt/3`, and `update_record/4` calls on a running or restarted
+  server to return `{:error, :not_found}`) when any of the following occurs:
 
   1. Explicit `Zeroconf.cancel(server, ref)` succeeds (`:ok`).
   2. Its owning process (`:owner` or `:into` `pid`) exits.
@@ -83,6 +83,10 @@ defmodule Zeroconf do
   5. The `Zeroconf` server terminates or restarts under supervision (a restarted
      server begins with a fresh registry).
 
+  Calling `cancel/2`, `update_service_txt/3`, or `update_record/4` against a
+  stopped or unavailable server instead raises an uncaught `:noproc` /
+  `GenServer.call` exit.
+
   Non-terminal events — including `{ref, {:service_renamed, %Zeroconf.Service{}}}`
   for `auto_rename: true` services and recoverable asynchronous update errors
   such as `{ref, {:error, %Zeroconf.Error{}}}` — keep `ref` active and usable.
@@ -90,9 +94,11 @@ defmodule Zeroconf do
   ## Failure, timeout, and error-aware consumption
 
   Because `resolve_host/3` and `query_record/4` halt silently on timeout,
-  backend error, or server disconnect, callers that need to distinguish "no
-  records matched before timeout" from an operational failure should use a
-  continuous discovery API:
+  non-`:invalid_option` startup errors, runtime backend errors, and server
+  exits (raising only on eager validation errors or a backend startup
+  `:invalid_option`), callers that need to distinguish "no records matched
+  before timeout" from an operational failure should use a continuous discovery
+  API:
 
       # Lazy stream: catch operational failures and server disconnects
       try do
@@ -103,7 +109,7 @@ defmodule Zeroconf do
       end
 
       # Message mode: handle startup errors, {ref, :timeout}, {ref, {:error, err}},
-      # and server exit explicitly; cancel on early completion.
+      # and server exit explicitly; cancel safely on early completion.
       zc = MyApp.Zeroconf
       mon = Process.monitor(zc)
 
@@ -112,7 +118,16 @@ defmodule Zeroconf do
           receive do
             {^ref, {:record_added, record}} ->
               Process.demonitor(mon, [:flush])
-              :ok = Zeroconf.cancel(zc, ref)
+
+              try do
+                case Zeroconf.cancel(zc, ref) do
+                  :ok -> :ok
+                  {:error, :not_found} -> :ok
+                end
+              catch
+                :exit, _ -> :ok
+              end
+
               {:ok, record}
 
             {^ref, :timeout} ->
@@ -524,7 +539,9 @@ defmodule Zeroconf do
   `{:error, %Zeroconf.Error{reason: :disconnected}}` if `server` exits during
   setup). With `timeout: :infinity` (default), the subscription lifetime itself
   is unbounded, while the initial synchronous setup request still uses the
-  server's default `5_000` ms call timeout. With a finite `:timeout`, one
+  server's default `5_000` ms internal setup budget (plus a `1_000` ms outer
+  `GenServer.call` grace window, so a completely unresponsive server times out
+  after roughly `6_000` ms). With a finite `:timeout`, one
   monotonic deadline starts at the call and covers both setup and active
   subscription lifetime (never reset by arriving events): if setup fails or
   expires before a handle is established (including `timeout: 0`), returns

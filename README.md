@@ -98,17 +98,21 @@ events =
 ```
 
 A `ref` returned by publishing or `into: pid` discovery ceases to be valid (so
-subsequent `cancel/2`, `update_service_txt/3`, and `update_record/4` return
-`{:error, :not_found}`) when cancelled explicitly, when its owner exits, when a
-finite `into: pid` discovery `:timeout` expires, or when the backend emits a
-terminal event (such as a late `:collision` with `auto_rename: false`).
+subsequent `cancel/2`, `update_service_txt/3`, and `update_record/4` on a
+running or restarted server return `{:error, :not_found}`) when cancelled
+explicitly, when its owner exits, when a finite `into: pid` discovery `:timeout`
+expires, when the backend emits a terminal event (such as a late `:collision`
+with `auto_rename: false`), or when the server terminates/restarts. Calling an
+unavailable server raises an uncaught `:noproc` / `GenServer.call` exit.
 
 For link-local IPv6 resolution across multiple interfaces, pass `scoped: true`
 to `resolve_service/3` or `resolve_host/3` so results include the
 `interface_index` (`{ip, interface_index}`, deduplicated per interface). Note
-that `resolve_host/3` and `query_record/4` halt cleanly with empty or partial
-results on timeout, backend error, or server disconnect; use `watch_record/4`
-when you need to distinguish empty timeouts from operational errors:
+that on `resolve_host/3` and `query_record/4`, eager option errors and backend
+startup `:invalid_option` raise `%Zeroconf.Error{}`, while other startup
+failures and all runtime errors, timeouts, or server exits halt cleanly with
+empty or partial results; use `watch_record/4` when you need to distinguish
+empty timeouts from operational errors:
 
 ```elixir
 {:ok, service} =
