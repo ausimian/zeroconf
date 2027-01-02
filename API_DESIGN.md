@@ -320,19 +320,21 @@ continuous discovery watch):
    `pid()` (returning `{:error, %Zeroconf.Error{reason: :invalid_option}}` if
    `:into` or another option is invalid), subscribes immediately on
    `Zeroconf.Server` with `pid` as the monitored owner, and returns
-   `{:ok, ref}` or `{:error, %Zeroconf.Error{}}`. With a finite `:timeout`, one
-   monotonic deadline starts at the call and covers both setup and active
-   subscription lifetime (never reset by arriving events): setup failures
-   (including `timeout: 0` or setup deadline expiry) return
-   `{:error, %Zeroconf.Error{}}` without returning a `ref` or sending
-   `{ref, :timeout}`; once `{:ok, ref}` is returned, expiry cancels the backend
-   watch, releases ownership tracking, and delivers `{ref, :timeout}` once to
-   `pid` (after which `Zeroconf.cancel(zc, ref)` returns `{:error, :not_found}`).
-   The recipient `pid` receives `{ref, event}` messages until
-   `Zeroconf.cancel(zc, ref)` is called, the deadline expires, a terminal error
-   occurs, or `pid` exits. Passing `:owner` on public discovery functions is
-   rejected; use `:into` instead (`:owner` remains for publishing and low-level
-   `Zeroconf.Server` calls).
+   `{:ok, ref}` or `{:error, %Zeroconf.Error{}}`. With `timeout: :infinity`
+   (the default), the subscription lifetime itself is unbounded, while the
+   initial synchronous setup request still uses the server's default `5_000` ms
+   call timeout. With a finite `:timeout`, one monotonic deadline starts at the
+   call and covers both setup and active subscription lifetime (never reset by
+   arriving events): setup failures (including `timeout: 0` or setup deadline
+   expiry) return `{:error, %Zeroconf.Error{}}` without returning a `ref` or
+   sending `{ref, :timeout}`; once `{:ok, ref}` is returned, expiry cancels the
+   backend watch, releases ownership tracking, and delivers `{ref, :timeout}`
+   once to `pid` (after which `Zeroconf.cancel(zc, ref)` returns
+   `{:error, :not_found}`). The recipient `pid` receives `{ref, event}`
+   messages until `Zeroconf.cancel(zc, ref)` is called, the deadline expires, a
+   terminal error occurs, or `pid` exits. Passing `:owner` on public discovery
+   functions is rejected; use `:into` instead (`:owner` remains for publishing
+   and low-level `Zeroconf.Server` calls).
 
 `browse_services/3` accepts the base service type (such as `"_http._tcp"`) and
 an optional portable `subtype:` filter carrying a single DNS-SD subtype label
@@ -400,7 +402,7 @@ Zeroconf.watch_record(zc, "myalias.local", :txt, class: :in, interface_index: 0)
 [ip] = Enum.take(service.addresses, 1)
 :gen_tcp.connect(ip, service.port, [])
 
-# Or collect all IPs arriving before timeout (returns [] on timeout):
+# Or collect all IPs arriving before timeout (empty or partial on timeout):
 ips = Enum.to_list(service.addresses)
 
 # Opt into scoped {ip, interface_index} tuples for link-local IPv6 across interfaces:
@@ -413,7 +415,7 @@ ips = Enum.to_list(service.addresses)
 # (If a client requires a zone-qualified string like "fe80::1%en0", resolve the
 # interface name from `if_idx` via `:net.if_index2name/1`.)
 
-# Standalone host & record streams (lazy Stream.resource, deduplicated, empty on timeout)
+# Standalone host & record streams (lazy Stream.resource, deduplicated, empty or partial on timeout)
 ips     = Zeroconf.resolve_host(zc, "myalias.local", timeout: 5_000, family: :any) |> Enum.to_list()
 scoped  = Zeroconf.resolve_host(zc, "myalias.local", timeout: 5_000, family: :inet6, scoped: true) |> Enum.to_list()
 records = Zeroconf.query_record(zc, "myalias.local", :txt, timeout: 5_000) |> Enum.to_list()
@@ -432,10 +434,17 @@ Stream guarantees:
 - Invalid arguments or options raise `%Zeroconf.Error{reason: :invalid_option}`
   eagerly on `resolve_host/3` and `query_record/4` (and return
   `{:error, %Zeroconf.Error{reason: :invalid_option}}` on `resolve_service/3`
-  and `resolve_address/3`).
-- On enumeration, `resolve_host/3`, `query_record/4`, and `service.addresses`
-  halt cleanly with empty or partial results on timeout, backend error (other
-  than `:invalid_option`), or server disconnect without raising.
+  and `resolve_address/3`, except malformed IP addresses passed to
+  `resolve_address/3` or `register_alias/4`, which return
+  `{:error, %Zeroconf.Error{reason: :invalid_rdata}}`; oversized record RDATA
+  exceeding 65,535 bytes returns `:invalid_option` with detail
+  `{:rdata, :too_long}`).
+- On enumeration of `resolve_host/3`, `query_record/4`, and
+  `service.addresses`: a backend startup `:invalid_option` error raises
+  `%Zeroconf.Error{}` during enumeration, while other startup failures halt
+  silently with `[]`. Once running, all runtime errors (including backend
+  errors), timeout expiry, and server exits halt cleanly with empty or partial
+  results without raising.
 
 ### Failure, Timeout, Ref Validity & Error-Aware Consumption
 
@@ -449,15 +458,17 @@ A `ref` returned by publishing or `into: pid` discovery ceases to be valid
    delivering `{ref, :timeout}` once).
 4. The backend emits a terminal event (for example a late `:collision` with
    `auto_rename: false` or a fatal browse/watch error).
+5. The `Zeroconf` server terminates or restarts under supervision (a restarted
+   server begins with a fresh registry).
 
 | Scenario | Continuous stream | `into: pid` discovery | `resolve_host/3` / `query_record/4` | `resolve_service/3` / `resolve_address/3` |
 | --- | --- | --- | --- | --- |
-| Invalid / unknown / duplicate option | Raises `:invalid_option` eagerly | Returns `{:error, %Zeroconf.Error{reason: :invalid_option}}` | Raises `:invalid_option` eagerly | Returns `{:error, %Zeroconf.Error{reason: :invalid_option}}` |
-| `timeout: 0` | Yields `[]` without opening a watch | Returns `{:error, %Zeroconf.Error{reason: :timeout}}` (no `ref`, no `:timeout` msg) | Yields `[]` without opening a watch | Returns `{:error, %Zeroconf.Error{reason: :timeout}}` |
+| Invalid / unknown / duplicate option | Raises `:invalid_option` eagerly | Returns `{:error, %Zeroconf.Error{reason: :invalid_option}}` | Raises `:invalid_option` eagerly | Returns `{:error, %Zeroconf.Error{reason: :invalid_option}}` (malformed IP on `resolve_address/3`: `:invalid_rdata`) |
+| `timeout: 0` | Yields `[]` without opening a watch | Returns `{:error, %Zeroconf.Error{reason: :timeout}}` (no `ref`, no `:timeout` msg) | Yields `[]` without opening a watch | Permits immediate synchronous backend completion; returns `{:error, %Zeroconf.Error{reason: :timeout}}` otherwise |
 | Finite `:timeout` expiry | Ends normally (no sentinel) | Cancels watch and sends `{ref, :timeout}` once | Halts with empty or partial results | Metadata/reverse lookup returns `{:error, %Zeroconf.Error{reason: :timeout}}`; `service.addresses` halts |
-| Startup backend error | Raises `%Zeroconf.Error{}` | Returns `{:error, %Zeroconf.Error{}}` | Halts with `[]` | Returns `{:error, %Zeroconf.Error{}}` |
-| Mid-stream / runtime error | Raises `%Zeroconf.Error{}` | Delivers `{ref, {:error, %Zeroconf.Error{}}}` | Halts with partial results | `service.addresses` halts with partial results |
-| Server down / exit | Raises `:disconnected` | Returns `{:error, :disconnected}` on setup; monitor `server` for later crashes | Halts with empty or partial results | `GenServer.call` exits |
+| Startup backend error | Raises `%Zeroconf.Error{}` | Returns `{:error, %Zeroconf.Error{}}` | Raises `:invalid_option`; other startup errors halt with `[]` | Returns `{:error, %Zeroconf.Error{}}` |
+| Mid-stream / runtime error | Raises `%Zeroconf.Error{}` | Delivers `{ref, {:error, %Zeroconf.Error{}}}` | Halts with empty or partial results | `service.addresses` halts with empty or partial results |
+| Server down / exit | Raises `:disconnected` | Returns `{:error, %Zeroconf.Error{reason: :disconnected}}` on setup; monitor `server` for later crashes | Halts with empty or partial results | Unavailable server causes an uncaught `GenServer.call` exit; backend-requested stop fails pending calls with `{:error, %Zeroconf.Error{reason: :disconnected}}` |
 
 When you need to distinguish an empty timeout from an operational failure or
 daemon disconnect, use a continuous discovery API (`watch_record/4`,

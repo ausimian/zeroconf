@@ -10,10 +10,10 @@ defmodule Zeroconf.Error do
 
   | Reason | Meaning |
   | --- | --- |
-  | `:invalid_option` | Unknown, duplicate, or out-of-range option or argument (validated before opening backend resources). |
+  | `:invalid_option` | Unknown, duplicate, or out-of-range option or argument (including oversized record RDATA with detail `{:rdata, :too_long}`; validated before opening backend resources). |
   | `:invalid_txt` | Malformed RFC 6763 TXT record entry list (e.g. key containing `=` or entry > 255 bytes). |
   | `:invalid_dns_name` | Invalid DNS label or name. |
-  | `:invalid_rdata` | Invalid DNS record RDATA (e.g. malformed IP or RDATA > 65,535 bytes). |
+  | `:invalid_rdata` | Malformed DNS record RDATA or IP address (for example an invalid IP passed to `Zeroconf.resolve_address/3` or `Zeroconf.register_alias/4`). |
   | `:invalid_state` | Operation is not valid in the current backend or protocol state. |
   | `:collision` | Name or record conflict (for example a late post-establishment collision on a service registered with `auto_rename: false`). |
   | `:not_found` | Requested resource or lookup target was not found. |
@@ -34,9 +34,10 @@ defmodule Zeroconf.Error do
     options, setup timeout, and server exit) and delivers runtime errors as
     `{ref, {:error, %Zeroconf.Error{}}}`.
   - **Bounded resolutions** (`Zeroconf.resolve_host/3`,
-    `Zeroconf.query_record/4`) raise `:invalid_option` eagerly on bad input,
-    but halt silently with empty or partial results on timeout, backend errors,
-    and server disconnects.
+    `Zeroconf.query_record/4`) raise `:invalid_option` eagerly on bad input
+    and if the backend returns `:invalid_option` during startup; other startup
+    failures and all subsequent runtime errors, timeouts, and server exits halt
+    silently with empty or partial results.
   - **Direct calls** (`Zeroconf.register_service/2`,
     `Zeroconf.register_alias/4`, `Zeroconf.register_record/3`,
     `Zeroconf.update_service_txt/3`, `Zeroconf.update_record/4`,

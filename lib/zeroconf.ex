@@ -31,9 +31,10 @@ defmodule Zeroconf do
 
   ## Options and ownership rules
 
-  Every public function accepts a proper keyword list and rejects unknown keys
-  (including internal keys such as `:deadline`) and duplicate keys with
-  `%Zeroconf.Error{reason: :invalid_option}`.
+  Public discovery, resolution, and publishing functions accept a proper keyword
+  list and reject unknown keys (including internal keys such as `:deadline`)
+  and duplicate keys with `%Zeroconf.Error{reason: :invalid_option}`.
+  (`child_spec/1` passes options through unchanged without validating them.)
 
   - **Publishing** (`register_service/2`, `register_alias/4`,
     `register_record/3`) accepts `:owner` (default `self()`). The server
@@ -52,10 +53,10 @@ defmodule Zeroconf do
 
   | Function family | Default delivery | Opt-in / finite bound | Timeout expiry | Operational error / disconnect |
   | --- | --- | --- | --- | --- |
-  | `browse_services/3`, `browse_service_types/2`, `browse_domains/2`, `watch_record/4` | Lazy `Enumerable.t()` of event payloads | `into: pid` for `{:ok, ref}` + `{ref, event}` messages | Default `:infinity`. Finite `:timeout` ends stream normally (no sentinel) or retires `ref` and sends one `{ref, :timeout}` in `into: pid` mode. | Stream raises `%Zeroconf.Error{}`; `into: pid` returns `{:error, err}` on startup/exit and delivers `{ref, {:error, err}}` on runtime errors. |
-  | `resolve_service/3` | `{:ok, %Zeroconf.Service{}}` with lazy `addresses` stream | `:timeout` (default `5_000` ms), `:scoped` (default `false`) | Metadata lookup returns `{:error, %Zeroconf.Error{reason: :timeout}}`; `service.addresses` halts empty/partial without raising. | Metadata lookup returns `{:error, err}` (or exits if `server` is down); `service.addresses` halts without raising. |
-  | `resolve_host/3`, `query_record/4` | Lazy deduplicated `Enumerable.t()` | `:timeout` (default `5_000` ms), `:scoped` on `resolve_host/3` | Halts with empty or partial results without raising (`timeout: 0` yields `[]`). | Eager validation raises `:invalid_option`; runtime/startup errors (other than `:invalid_option`) and server exit halt without raising. |
-  | `resolve_address/3` | `{:ok, hostname}` | `:timeout` (default `5_000` ms) | Returns `{:error, %Zeroconf.Error{reason: :timeout}}`. | Returns `{:error, err}` (or exits if `server` is down). |
+  | `browse_services/3`, `browse_service_types/2`, `browse_domains/2`, `watch_record/4` | Lazy `Enumerable.t()` of event payloads | `into: pid` for `{:ok, ref}` + `{ref, event}` messages | Default `:infinity` (unbounded subscription; `into: pid` setup still uses a `5_000` ms call timeout). Finite `:timeout` ends stream normally (no sentinel) or retires `ref` and sends one `{ref, :timeout}` in `into: pid` mode. | Stream raises `%Zeroconf.Error{}`; `into: pid` returns `{:error, err}` on startup/exit and delivers `{ref, {:error, err}}` on runtime errors. |
+  | `resolve_service/3` | `{:ok, %Zeroconf.Service{}}` with lazy `addresses` stream | `:timeout` (default `5_000` ms), `:scoped` (default `false`) | Metadata lookup returns `{:error, %Zeroconf.Error{reason: :timeout}}` unless completed immediately; `service.addresses` halts empty/partial without raising. | Metadata lookup returns `{:error, err}` (backend stop fails pending calls with `:disconnected`; unavailable server causes an uncaught `GenServer.call` exit). `service.addresses` raises startup `:invalid_option`, and halts on other startup or any runtime errors/exits. |
+  | `resolve_host/3`, `query_record/4` | Lazy deduplicated `Enumerable.t()` | `:timeout` (default `5_000` ms), `:scoped` on `resolve_host/3` | Halts with empty or partial results without raising (`timeout: 0` yields `[]`). | Eager validation and backend startup `:invalid_option` raise `:invalid_option`; other startup failures and all runtime errors or server exits halt without raising. |
+  | `resolve_address/3` | `{:ok, hostname}` | `:timeout` (default `5_000` ms) | Returns `{:error, %Zeroconf.Error{reason: :timeout}}` unless completed immediately. | Returns `{:error, err}` (backend stop fails pending calls with `:disconnected`; unavailable server causes an uncaught `GenServer.call` exit). |
   | `register_service/2`, `register_alias/4`, `register_record/3` | `{:ok, ref, %Zeroconf.Service{}}` or `{:ok, ref}` | `owner: pid` (default `self()`) | Call/pending budget defaults to `5_000` ms (`{:error, %Zeroconf.Error{reason: :timeout}}`). | Initial conflict returns `{:error, :collision}`; late events arrive as `{ref, event}`. |
 
   Internal daemon batch markers (`:all_for_now` and `:done`) are used only by
@@ -79,6 +80,8 @@ defmodule Zeroconf do
      name collision on a service registered with `auto_rename: false`, where
      `{ref, {:error, %Zeroconf.Error{reason: :collision}}}` is delivered once,
      or a fatal browse/watch error).
+  5. The `Zeroconf` server terminates or restarts under supervision (a restarted
+     server begins with a fresh registry).
 
   Non-terminal events — including `{ref, {:service_renamed, %Zeroconf.Service{}}}`
   for `auto_rename: true` services and recoverable asynchronous update errors
@@ -99,17 +102,34 @@ defmodule Zeroconf do
         e in Zeroconf.Error -> {:error, e}
       end
 
-      # Message mode: handle {ref, :timeout} and {ref, {:error, err}} explicitly
-      {:ok, ref} =
-        Zeroconf.watch_record(MyApp.Zeroconf, "printer.local", :txt,
-          into: self(),
-          timeout: 3_000
-        )
+      # Message mode: handle startup errors, {ref, :timeout}, {ref, {:error, err}},
+      # and server exit explicitly; cancel on early completion.
+      zc = MyApp.Zeroconf
+      mon = Process.monitor(zc)
 
-      receive do
-        {^ref, {:record_added, record}} -> {:ok, record}
-        {^ref, :timeout} -> :empty
-        {^ref, {:error, %Zeroconf.Error{} = err}} -> {:error, err}
+      case Zeroconf.watch_record(zc, "printer.local", :txt, into: self(), timeout: 3_000) do
+        {:ok, ref} ->
+          receive do
+            {^ref, {:record_added, record}} ->
+              Process.demonitor(mon, [:flush])
+              :ok = Zeroconf.cancel(zc, ref)
+              {:ok, record}
+
+            {^ref, :timeout} ->
+              Process.demonitor(mon, [:flush])
+              :empty
+
+            {^ref, {:error, %Zeroconf.Error{} = err}} ->
+              Process.demonitor(mon, [:flush])
+              {:error, err}
+
+            {:DOWN, ^mon, :process, _pid, reason} ->
+              {:error, Zeroconf.Error.new(:disconnected, reason)}
+          end
+
+        {:error, %Zeroconf.Error{} = err} ->
+          Process.demonitor(mon, [:flush])
+          {:error, err}
       end
 
   In `into: pid` mode, startup server exits are caught and returned as
@@ -502,14 +522,17 @@ defmodule Zeroconf do
   (including `{:error, %Zeroconf.Error{reason: :invalid_option}}` if `:into` is
   not a `pid()` or another option is invalid, and
   `{:error, %Zeroconf.Error{reason: :disconnected}}` if `server` exits during
-  setup). With a finite `:timeout`, one monotonic deadline starts at the call
-  and covers both setup and active subscription lifetime (never reset by
-  arriving events): if setup fails or expires before a handle is established
-  (including `timeout: 0`), returns `{:error, %Zeroconf.Error{}}` without
-  returning a ref or sending `{ref, :timeout}`; once `{:ok, ref}` is returned,
-  expiry cancels the backend watch and delivers `{ref, :timeout}` once to `pid`
-  (after which `Zeroconf.cancel/2` returns `{:error, :not_found}`). Events are
-  delivered to `pid` as `{ref, event}` messages (`{:service_added, instance}`,
+  setup). With `timeout: :infinity` (default), the subscription lifetime itself
+  is unbounded, while the initial synchronous setup request still uses the
+  server's default `5_000` ms call timeout. With a finite `:timeout`, one
+  monotonic deadline starts at the call and covers both setup and active
+  subscription lifetime (never reset by arriving events): if setup fails or
+  expires before a handle is established (including `timeout: 0`), returns
+  `{:error, %Zeroconf.Error{}}` without returning a ref or sending
+  `{ref, :timeout}`; once `{:ok, ref}` is returned, expiry cancels the backend
+  watch and delivers `{ref, :timeout}` once to `pid` (after which
+  `Zeroconf.cancel/2` returns `{:error, :not_found}`). Events are delivered to
+  `pid` as `{ref, event}` messages (`{:service_added, instance}`,
   `{:service_removed, instance}`, `:timeout`, `{:error, error}`) until
   `Zeroconf.cancel/2` is called, the deadline expires, a terminal error occurs,
   or `pid` exits. Monitor `server` if you need notification when the server
@@ -522,7 +545,10 @@ defmodule Zeroconf do
       default `0`.
     * `:subtype` — optional portable single DNS-SD subtype label starting with
       `"_"` (for example `"_admin"`), `3..63` bytes with no `.`, `,`, `\\`,
-      whitespace, or ASCII control bytes.
+      whitespace, or ASCII control bytes. The reserved `"_dns-sd._udp"` with
+      `subtype: "_services"` combination is rejected (case-insensitively, with
+      or without a trailing `"."`), while `subtype: "_services"` remains valid
+      for ordinary service types.
     * `:timeout` — absolute deadline in milliseconds (`0..0xFFFF_FFFF`) or
       `:infinity` (default `:infinity`).
     * `:into` — optional recipient `pid()` opting into immediate `{ref, event}`
@@ -749,18 +775,22 @@ defmodule Zeroconf do
   stream bounded by `:timeout` (default `5_000` ms).
 
   Validation failures return `{:error, %Zeroconf.Error{reason: :invalid_option}}`
-  rather than raising. Metadata lookup failures (including timeout) return
-  `{:error, %Zeroconf.Error{}}`; if `server` is down or exits during the
-  metadata call, `GenServer.call` exits normally. When the resolved
+  rather than raising. Metadata lookup failures (including timeout when the
+  backend does not complete immediately) return `{:error, %Zeroconf.Error{}}`.
+  Calling an already-unavailable server raises an uncaught `GenServer.call` exit
+  (terminating the caller unless caught), whereas a backend-requested stop while
+  the call is in flight fails pending callers with
+  `{:error, %Zeroconf.Error{reason: :disconnected}}`. When the resolved
   `service.host` is `nil` or empty, `service.addresses` is `[]`.
 
   By default (`scoped: false`), `service.addresses` yields bare
   `:inet.ip_address()` tuples deduplicated by IP. Pass `scoped: true` to yield
   `{ip, interface_index}` tuples deduplicated by `{ip, interface_index}` so
   link-local IPv6 addresses reported on multiple interfaces retain their scope
-  ID. Like `resolve_host/3`, enumerating `service.addresses` halts cleanly with
-  empty or partial results on timeout, backend error, or server disconnect
-  without raising.
+  ID. Like `resolve_host/3`, enumerating `service.addresses` raises a backend
+  startup `:invalid_option` error during enumeration, while other startup
+  failures and all subsequent runtime errors, backend errors, timeouts, or
+  server exits halt cleanly with empty or partial results without raising.
 
   ## Options
 
@@ -794,8 +824,11 @@ defmodule Zeroconf do
 
   Arguments and options are validated eagerly up front (raising
   `%Zeroconf.Error{reason: :invalid_option}` on invalid input). On enumeration,
-  `timeout: 0` yields `[]` immediately without opening a watch; finite expiry,
-  backend errors (other than `:invalid_option`), and server disconnects halt
+  `timeout: 0` yields `[]` immediately without opening a watch; a backend
+  startup `:invalid_option` error raises `%Zeroconf.Error{}` during
+  enumeration, while other startup failures (timeout, server unavailable, or
+  other backend errors) halt cleanly with `[]`. Once running, all runtime errors
+  (including backend errors), finite timeout expiry, and server exits halt
   cleanly with empty or partial results without raising. For error-aware
   observation of operational failures, use `watch_record/4` or the other
   continuous discovery functions (lazy stream rescue or `into: pid`).
@@ -837,11 +870,13 @@ defmodule Zeroconf do
   Arguments and options are validated eagerly up front (raising
   `%Zeroconf.Error{reason: :invalid_option}` on invalid input). Records are
   deduplicated by `{name, type, class, rdata, interface_index}`. On
-  enumeration, `timeout: 0` yields `[]` immediately without opening a watch;
-  finite expiry, backend errors (other than `:invalid_option`), and server
-  disconnects halt cleanly with empty or partial results without raising. To
-  distinguish empty timeouts from operational errors or disconnects, use
-  `watch_record/4` instead.
+  enumeration, `timeout: 0` yields `[]` immediately without opening a watch; a
+  backend startup `:invalid_option` error raises `%Zeroconf.Error{}` during
+  enumeration, while other startup failures (timeout, server unavailable, or
+  other backend errors) halt cleanly with `[]`. Once running, all runtime errors
+  (including backend errors), finite timeout expiry, and server exits halt
+  cleanly with empty or partial results without raising. To distinguish empty
+  timeouts from operational errors or disconnects, use `watch_record/4` instead.
 
   ## Options
 
@@ -860,8 +895,12 @@ defmodule Zeroconf do
   Performs a reverse lookup (`ip` → hostname).
 
   Returns `{:ok, hostname}` on success or `{:error, %Zeroconf.Error{}}` on
-  invalid input, timeout, or daemon failure. If `server` is down or exits
-  during the lookup, `GenServer.call` exits normally.
+  invalid input (`:invalid_rdata` for malformed IP addresses, `:invalid_option`
+  for invalid options), timeout (when the backend does not complete
+  immediately), or daemon failure. Calling an already-unavailable server causes
+  an uncaught `GenServer.call` exit (terminating the caller unless caught),
+  whereas a backend-requested stop while the lookup is in flight fails pending
+  callers with `{:error, %Zeroconf.Error{reason: :disconnected}}`.
 
   ## Options
 
