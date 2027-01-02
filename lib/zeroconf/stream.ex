@@ -346,10 +346,12 @@ defmodule Zeroconf.Stream do
   defp stop_relay(nil, nil), do: :ok
 
   defp stop_relay(relay_pid, relay_mon) do
+    Process.demonitor(relay_mon, [:flush])
+    shutdown_mon = Process.monitor(relay_pid)
     Process.exit(relay_pid, :kill)
 
     receive do
-      {:DOWN, ^relay_mon, :process, ^relay_pid, _reason} -> :ok
+      {:DOWN, ^shutdown_mon, :process, ^relay_pid, _reason} -> :ok
     end
   end
 

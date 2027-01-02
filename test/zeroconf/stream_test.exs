@@ -644,5 +644,55 @@ defmodule Zeroconf.StreamTest do
         assert_receive {:EXIT, ^server, {:shutdown, ^disconnect_err}}
       end
     end
+
+    @tag :capture_log
+    test "halting a suspended stream after consuming relay :DOWN on server disconnect does not hang" do
+      Process.flag(:trap_exit, true)
+      ip = {192, 168, 1, 96}
+      rec = %Record{name: "suspend.local", type: :txt, rdata: <<3, "s=1">>}
+      disconnect_err = Error.new(:disconnected, :eof)
+
+      # 1. resolve_host suspended enumeration in the same process that owns relay_mon
+      host_server = start_server(watch_host_events: [{:address_added, ip, 0}])
+
+      host_task =
+        Task.async(fn ->
+          {:suspended, [^ip], host_cont} =
+            Enumerable.reduce(
+              ZStream.resolve_host(host_server, "suspend.local", timeout: 5_000),
+              {:cont, []},
+              fn elem, acc -> {:suspend, [elem | acc]} end
+            )
+
+          send(host_server, {:mock_stop, {:shutdown, disconnect_err}, []})
+          assert_receive {:DOWN, _relay_mon, :process, _relay_pid, :normal}, 1_000
+
+          host_cont.({:halt, []})
+        end)
+
+      assert {:halted, []} = Task.await(host_task, 1_000)
+      assert_receive {:EXIT, ^host_server, {:shutdown, ^disconnect_err}}
+
+      # 2. query_record suspended enumeration in the same process that owns relay_mon
+      rec_server = start_server(watch_record_events: [{:record_added, rec}])
+
+      rec_task =
+        Task.async(fn ->
+          {:suspended, [^rec], rec_cont} =
+            Enumerable.reduce(
+              ZStream.query_record(rec_server, "suspend.local", :txt, timeout: 5_000),
+              {:cont, []},
+              fn elem, acc -> {:suspend, [elem | acc]} end
+            )
+
+          send(rec_server, {:mock_stop, {:shutdown, disconnect_err}, []})
+          assert_receive {:DOWN, _relay_mon, :process, _relay_pid, :normal}, 1_000
+
+          rec_cont.({:halt, []})
+        end)
+
+      assert {:halted, []} = Task.await(rec_task, 1_000)
+      assert_receive {:EXIT, ^rec_server, {:shutdown, ^disconnect_err}}
+    end
   end
 end
