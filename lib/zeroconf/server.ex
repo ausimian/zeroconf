@@ -1191,7 +1191,7 @@ defmodule Zeroconf.Server do
           {effective_deadline, use_handoff?, call_token},
           state.backend.resolve_service_meta(
             instance,
-            put_deadline_opt(backend_opts, effective_deadline),
+            put_deadline_opt(delete_opt(backend_opts, :scoped), effective_deadline),
             state.backend_state
           )
         )

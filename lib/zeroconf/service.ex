@@ -10,6 +10,13 @@ defmodule Zeroconf.Service do
   @type txt_entry :: String.t() | {String.t(), binary()}
   @type txt :: [txt_entry()]
 
+  @typedoc """
+  An element yielded by `addresses`: either a bare `:inet.ip_address()`
+  (default, `scoped: false`) or `{ip, interface_index}` when resolved with
+  `scoped: true`.
+  """
+  @type address :: :inet.ip_address() | {:inet.ip_address(), non_neg_integer()}
+
   @type t :: %__MODULE__{
           name: String.t(),
           type: String.t(),

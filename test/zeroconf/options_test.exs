@@ -384,5 +384,38 @@ defmodule Zeroconf.OptionsTest do
                  parser.(improper_into)
       end
     end
+
+    test "parses and validates :scoped for resolve_service and resolve_host" do
+      assert {:ok, [timeout: 5_000, family: :any, scoped: false]} ==
+               Options.parse_resolve_service_opts([])
+
+      assert {:ok, [timeout: 1_000, family: :inet6, scoped: true]} ==
+               Options.parse_resolve_service_opts(timeout: 1_000, family: :inet6, scoped: true)
+
+      assert {:ok, [timeout: 5_000, family: :any, interface_index: 0, scoped: false]} ==
+               Options.parse_resolve_host_opts([])
+
+      assert {:ok, [timeout: 2_000, family: :inet6, interface_index: 3, scoped: true]} ==
+               Options.parse_resolve_host_opts(
+                 timeout: 2_000,
+                 family: :inet6,
+                 interface_index: 3,
+                 scoped: true
+               )
+
+      for bad_scoped <- [:yes, 1, "true", nil] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:scoped, ^bad_scoped}}} =
+                 Options.parse_resolve_service_opts(scoped: bad_scoped)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:scoped, ^bad_scoped}}} =
+                 Options.parse_resolve_host_opts(scoped: bad_scoped)
+      end
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :scoped}}} =
+               Options.parse_resolve_service_opts(scoped: true, scoped: false)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :scoped}}} =
+               Options.parse_resolve_host_opts(scoped: true, scoped: false)
+    end
   end
 end
