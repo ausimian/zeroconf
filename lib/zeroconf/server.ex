@@ -1911,8 +1911,9 @@ defmodule Zeroconf.Server do
             Process.demonitor(entry.mon_ref, [:flush])
 
             next_bs =
-              cancel_late_handle(
+              cancel_rejected_pending(
                 result,
+                token,
                 next_state.registry,
                 next_state.backend,
                 next_state.backend_state,
@@ -1925,8 +1926,9 @@ defmodule Zeroconf.Server do
             Process.demonitor(entry.mon_ref, [:flush])
 
             next_bs =
-              cancel_late_handle(
+              cancel_rejected_pending(
                 result,
+                token,
                 next_state.registry,
                 next_state.backend,
                 next_state.backend_state,
@@ -2528,6 +2530,15 @@ defmodule Zeroconf.Server do
 
   defp timer_ms_for_deadline({:monotonic, deadline_ms, _zero_ok?}) do
     min(max(deadline_ms - :erlang.monotonic_time(:millisecond), 0), @max_timeout)
+  end
+
+  defp cancel_rejected_pending(:ok, token, _registry, backend, bs, _batch_retired) do
+    {_status, next_bs} = cancel_pending_backend(backend, token, bs)
+    next_bs
+  end
+
+  defp cancel_rejected_pending(result, _token, registry, backend, bs, batch_retired) do
+    cancel_late_handle(result, registry, backend, bs, batch_retired)
   end
 
   defp cancel_late_handle(
