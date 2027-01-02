@@ -2128,6 +2128,26 @@ defmodule Zeroconf.StreamTest do
       assert_clean_server!(server)
     end
 
+    test "killing enumerator during a blocked :via lookup terminates the lookup worker promptly" do
+      test_pid = self()
+
+      {enum_pid, enum_mon} =
+        spawn_monitor(fn ->
+          ZStream.browse_services({:via, SlowVia, {:latch, test_pid}}, "_kill-stream._tcp",
+            timeout: 5_000
+          )
+          |> Enum.to_list()
+        end)
+
+      assert_receive {:via_lookup_pid, lookup_pid}, 500
+      lookup_mon = Process.monitor(lookup_pid)
+
+      Process.exit(enum_pid, :kill)
+      assert_receive {:DOWN, ^enum_mon, :process, ^enum_pid, :killed}, 500
+      assert_receive {:DOWN, ^lookup_mon, :process, ^lookup_pid, :killed}, 500
+      refute Process.alive?(lookup_pid)
+    end
+
     test "premature backend :timeout error before stream deadline raises %Zeroconf.Error{}" do
       premature_err = Error.new(:timeout, :daemon_busy)
       server = start_server(browse_services_error: premature_err)

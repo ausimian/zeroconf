@@ -2929,9 +2929,39 @@ defmodule Zeroconf.ServerTest do
         pid
       end
 
+      def whereis_name({:latch, notify_pid}) do
+        send(notify_pid, {:via_lookup_pid, self()})
+
+        receive do
+          :never_released -> :undefined
+        end
+      end
+
       def whereis_name({:agent, agent}) do
         Agent.get(agent, & &1)
       end
+    end
+
+    test "killing caller during a blocked :via lookup in message mode terminates the lookup worker promptly" do
+      test_pid = self()
+
+      {caller, caller_mon} =
+        spawn_monitor(fn ->
+          Zeroconf.browse_services(
+            {:via, SlowViaRegistry, {:latch, test_pid}},
+            "_kill-via._tcp",
+            into: test_pid,
+            timeout: 5_000
+          )
+        end)
+
+      assert_receive {:via_lookup_pid, lookup_pid}, 500
+      lookup_mon = Process.monitor(lookup_pid)
+
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^caller_mon, :process, ^caller, :killed}, 500
+      assert_receive {:DOWN, ^lookup_mon, :process, ^lookup_pid, :killed}, 500
+      refute Process.alive?(lookup_pid)
     end
 
     test "message-mode finite discovery bounds slow :via lookups and pins PID across registry reassignment" do

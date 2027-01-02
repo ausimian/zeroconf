@@ -451,10 +451,22 @@ defmodule Zeroconf.Server do
   end
 
   defp resolve_named_within(server, deadline) do
-    parent = self()
+    caller = self()
     tag = make_ref()
 
-    {pid, mon_ref} =
+    {watcher_pid, watcher_mon} =
+      :erlang.spawn_monitor(fn ->
+        run_server_lookup_watcher(caller, tag, server, deadline)
+      end)
+
+    await_watcher_result(watcher_pid, watcher_mon, tag, deadline)
+  end
+
+  defp run_server_lookup_watcher(caller, tag, server, deadline) do
+    caller_mon = Process.monitor(caller)
+    watcher = self()
+
+    {lookup_pid, lookup_mon} =
       :erlang.spawn_monitor(fn ->
         result =
           case GenServer.whereis(server) do
@@ -462,30 +474,49 @@ defmodule Zeroconf.Server do
             _other -> :not_found
           end
 
-        Kernel.send(parent, {tag, result})
+        Kernel.send(watcher, {tag, result})
       end)
 
-    await_server_lookup(pid, mon_ref, tag, deadline)
+    await_lookup_in_watcher(caller, caller_mon, lookup_pid, lookup_mon, tag, deadline)
   end
 
-  defp await_server_lookup(pid, mon_ref, tag, deadline) do
+  defp await_lookup_in_watcher(caller, caller_mon, lookup_pid, lookup_mon, tag, deadline) do
     remaining = tight_gen_call_timeout_for_deadline(deadline)
 
     receive do
       {^tag, result} ->
-        Process.demonitor(mon_ref, [:flush])
-        if deadline_expired?(deadline), do: :timeout, else: result
+        Process.demonitor(lookup_mon, [:flush])
+        Process.demonitor(caller_mon, [:flush])
+        reply = if deadline_expired?(deadline), do: :timeout, else: result
+        Kernel.send(caller, {tag, reply})
 
-      {:DOWN, ^mon_ref, :process, ^pid, _reason} ->
-        drain_lookup_result(tag, deadline)
+      {:DOWN, ^caller_mon, :process, ^caller, _reason} ->
+        :erlang.exit(lookup_pid, :kill)
+        Process.demonitor(lookup_mon, [:flush])
+
+      {:DOWN, ^lookup_mon, :process, ^lookup_pid, _reason} ->
+        Process.demonitor(caller_mon, [:flush])
+        Kernel.send(caller, {tag, drain_lookup_result(tag, deadline)})
     after
       remaining ->
         if deadline_expired?(deadline) do
-          stop_lookup_process(pid, mon_ref, tag)
-          :timeout
+          stop_lookup_process(lookup_pid, lookup_mon, tag)
+          Process.demonitor(caller_mon, [:flush])
+          Kernel.send(caller, {tag, :timeout})
         else
-          await_server_lookup(pid, mon_ref, tag, deadline)
+          await_lookup_in_watcher(caller, caller_mon, lookup_pid, lookup_mon, tag, deadline)
         end
+    end
+  end
+
+  defp await_watcher_result(watcher_pid, watcher_mon, tag, deadline) do
+    receive do
+      {^tag, result} ->
+        Process.demonitor(watcher_mon, [:flush])
+        if deadline_expired?(deadline), do: :timeout, else: result
+
+      {:DOWN, ^watcher_mon, :process, ^watcher_pid, _reason} ->
+        drain_lookup_result(tag, deadline)
     end
   end
 
