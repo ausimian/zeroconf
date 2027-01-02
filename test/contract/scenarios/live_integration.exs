@@ -254,23 +254,20 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
       |> Zeroconf.resolve_host(host, family: :any, scoped: true, timeout: 1_500)
       |> Enum.to_list()
 
-    if Map.get(caps, :check_avahi_dual_stack_env, false) and
-         System.get_env("ZEROCONF_AVAHI_EXPECT_DUAL_STACK") in ["1", "true", "yes"] do
-      has_v4? = Enum.any?(scoped_addrs, fn {ip, _ifi} -> tuple_size(ip) == 4 end)
-      has_v6? = Enum.any?(scoped_addrs, fn {ip, _ifi} -> tuple_size(ip) == 8 end)
+    dual_stack_ifs =
+      if Map.get(caps, :check_avahi_dual_stack_env, false) and
+           System.get_env("ZEROCONF_AVAHI_EXPECT_DUAL_STACK") in ["1", "true", "yes"] do
+        has_v4? = Enum.any?(scoped_addrs, fn {ip, _ifi} -> tuple_size(ip) == 4 end)
+        has_v6? = Enum.any?(scoped_addrs, fn {ip, _ifi} -> tuple_size(ip) == 8 end)
 
-      assert has_v4? and has_v6?,
-             "expected dual-stack host #{host} to resolve both IPv4 and IPv6 addresses, " <>
-               "got #{inspect(scoped_addrs)}"
+        assert has_v4? and has_v6?,
+               "expected dual-stack host #{host} to resolve both IPv4 and IPv6 addresses, " <>
+                 "got #{inspect(scoped_addrs)}"
 
-      Helpers.wait_until(
-        fn -> avahi_dual_stack_tracked?(zc, svc_name, svc_type) end,
-        3_000,
-        fn ->
-          "expected avahi-daemon to report both IPv4 and IPv6 protocols for #{svc_name} (#{svc_type})"
-        end
-      )
-    end
+        wait_for_dual_stack_tracked_interfaces(fixture, zc, svc_name, svc_type)
+      else
+        MapSet.new()
+      end
 
     # Drain any additional per-interface additions already queued during resolution.
     extra_adds = collect_matching_events(browse_ref, :service_added, svc_name, svc_type, 100)
@@ -280,6 +277,8 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
 
     assert Enum.all?(added_by_if, fn {_if_idx, count} -> count == 1 end),
            "expected one :service_added per interface_index, got #{inspect(added)}"
+
+    assert_dual_stack_interfaces_present(dual_stack_ifs, added_by_if, :service_added)
 
     expected_ifs = MapSet.new(added, & &1.interface_index)
 
@@ -291,6 +290,7 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
            "expected one :service_removed per interface_index, got #{inspect(removed)}"
 
     assert MapSet.new(removed, & &1.interface_index) == expected_ifs
+    assert_dual_stack_interfaces_present(dual_stack_ifs, removed_by_if, :service_removed)
 
     assert :ok = Zeroconf.cancel(zc, browse_ref)
     Helpers.assert_live_handle_count(fixture, zc, 0)
@@ -533,24 +533,29 @@ defmodule Zeroconf.Contract.Scenarios.LiveIntegration do
     end
   end
 
-  defp avahi_dual_stack_tracked?(zc, svc_name, svc_type) do
-    case :sys.get_state(zc).backend_state do
-      %{tracked_items: tracked} ->
-        Enum.any?(Map.values(tracked), &items_have_dual_stack?(&1, svc_name, svc_type))
+  defp wait_for_dual_stack_tracked_interfaces(fixture, zc, svc_name, svc_type) do
+    assert function_exported?(fixture, :dual_stack_tracked_interfaces, 3),
+           "expected #{inspect(fixture)} to implement dual_stack_tracked_interfaces/3"
 
-      _other ->
-        false
-    end
+    Helpers.wait_until(
+      fn -> MapSet.size(fixture.dual_stack_tracked_interfaces(zc, svc_name, svc_type)) > 0 end,
+      3_000,
+      fn ->
+        "expected #{inspect(fixture)} to report both IPv4 and IPv6 protocols for #{svc_name} (#{svc_type})"
+      end
+    )
+
+    dual_stack_ifs = fixture.dual_stack_tracked_interfaces(zc, svc_name, svc_type)
+    assert MapSet.size(dual_stack_ifs) > 0
+    dual_stack_ifs
   end
 
-  defp items_have_dual_stack?(items, svc_name, svc_type) do
-    Enum.any?(items, fn
-      {%Instance{name: ^svc_name, type: ^svc_type}, protocols} ->
-        MapSet.member?(protocols, 0) and MapSet.member?(protocols, 1)
-
-      _other ->
-        false
-    end)
+  defp assert_dual_stack_interfaces_present(dual_stack_ifs, counts_by_if, event_kind) do
+    for if_idx <- dual_stack_ifs do
+      assert Map.get(counts_by_if, if_idx) == 1,
+             "expected dual-stack interface #{if_idx} to appear exactly once in #{inspect(event_kind)}, " <>
+               "got #{inspect(counts_by_if)}"
+    end
   end
 
   defp discover_local_host_ip(zc, token) do

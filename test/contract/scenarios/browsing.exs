@@ -251,7 +251,7 @@ defmodule Zeroconf.Contract.Scenarios.Browsing do
     Process.exit(stream_feeder, :kill)
 
     assert events != []
-    assert stream_elapsed < 350
+    assert stream_elapsed >= 90 and stream_elapsed < 350
     refute :timeout in events
     refute :all_for_now in events
     refute :done in events
@@ -283,6 +283,34 @@ defmodule Zeroconf.Contract.Scenarios.Browsing do
 
     # 4. Finite into: pid timeout is an absolute deadline (not reset by sustained traffic),
     #    delivers {ref, :timeout} once, ignores post-expiry events, and retires handle.
+    assert_busy_into_timeout(fixture, ctx)
+
+    # 4b. Silent finite into: pid timeout fires via server timer with zero traffic,
+    #     delivers {ref, :timeout} once within bounds, and cleans up automatically.
+    assert_silent_into_timeout(fixture, ctx)
+
+    # 5. Explicit cancel suppresses later :timeout.
+    assert {:ok, c_ref} =
+             Zeroconf.browse_services(ctx.zc, "_http._tcp", into: self(), timeout: 50)
+
+    assert :ok = Zeroconf.cancel(ctx.zc, c_ref)
+    refute_receive {^c_ref, :timeout}, 100
+    Helpers.assert_clean_state(fixture, ctx)
+
+    # 6. Terminal error suppresses later :timeout.
+    assert {:ok, e_ref} =
+             Zeroconf.browse_services(ctx.zc, "_http._tcp", into: self(), timeout: 80)
+
+    :ok = fixture.inject_handle_error(ctx, e_ref, :daemon_error)
+    assert_receive {^e_ref, {:error, %Error{reason: :daemon_error}}}, 1_000
+    refute_receive {^e_ref, :timeout}, 120
+    assert {:error, :not_found} = Zeroconf.cancel(ctx.zc, e_ref)
+    Helpers.assert_clean_state(fixture, ctx)
+  end
+
+  defp assert_busy_into_timeout(fixture, ctx) do
+    t1 = System.monotonic_time(:millisecond)
+
     assert {:ok, ref} =
              Zeroconf.browse_services(ctx.zc, "_http._tcp", into: self(), timeout: 100)
 
@@ -294,12 +322,11 @@ defmodule Zeroconf.Contract.Scenarios.Browsing do
         feed_periodic_services(fixture, ctx, token, "IntoTick", 20, 20)
       end)
 
-    t1 = System.monotonic_time(:millisecond)
     received = Helpers.collect_until_timeout!(ref, 600)
     into_elapsed = System.monotonic_time(:millisecond) - t1
 
     assert received != []
-    assert into_elapsed < 350
+    assert into_elapsed >= 90 and into_elapsed < 350
     refute :all_for_now in received
     refute :done in received
     assert {:error, :not_found} = Zeroconf.cancel(ctx.zc, ref)
@@ -318,23 +345,20 @@ defmodule Zeroconf.Contract.Scenarios.Browsing do
     Process.unlink(into_feeder)
     Process.exit(into_feeder, :kill)
     Helpers.assert_clean_state(fixture, ctx)
+  end
 
-    # 5. Explicit cancel suppresses later :timeout.
-    assert {:ok, c_ref} =
-             Zeroconf.browse_services(ctx.zc, "_http._tcp", into: self(), timeout: 50)
+  defp assert_silent_into_timeout(fixture, ctx) do
+    t0 = System.monotonic_time(:millisecond)
 
-    assert :ok = Zeroconf.cancel(ctx.zc, c_ref)
-    refute_receive {^c_ref, :timeout}, 100
-    Helpers.assert_clean_state(fixture, ctx)
+    assert {:ok, silent_ref} =
+             Zeroconf.browse_services(ctx.zc, "_http._tcp", into: self(), timeout: 100)
 
-    # 6. Terminal error suppresses later :timeout.
-    assert {:ok, e_ref} =
-             Zeroconf.browse_services(ctx.zc, "_http._tcp", into: self(), timeout: 80)
+    assert_receive {^silent_ref, :timeout}, 500
+    elapsed = System.monotonic_time(:millisecond) - t0
 
-    :ok = fixture.inject_handle_error(ctx, e_ref, :daemon_error)
-    assert_receive {^e_ref, {:error, %Error{reason: :daemon_error}}}, 1_000
-    refute_receive {^e_ref, :timeout}, 120
-    assert {:error, :not_found} = Zeroconf.cancel(ctx.zc, e_ref)
+    assert elapsed >= 90 and elapsed < 350
+    refute_receive {^silent_ref, _}, 80
+    assert {:error, :not_found} = Zeroconf.cancel(ctx.zc, silent_ref)
     Helpers.assert_clean_state(fixture, ctx)
   end
 

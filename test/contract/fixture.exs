@@ -285,4 +285,18 @@ defmodule Zeroconf.Contract.LiveFixture do
   cleanup assertions can verify real BEAM monitors via `Process.info(zc, :monitors)`.
   """
   @callback baseline_monitor_pids(pid()) :: [pid()]
+
+  @doc """
+  Optional callback returning the `MapSet` of interface indices where the live
+  backend currently tracks both IPv4 and IPv6 protocols for `{svc_name, svc_type}`
+  (used when `check_avahi_dual_stack_env` is enabled to assert dual-stack
+  coalescing on those exact interfaces).
+  """
+  @callback dual_stack_tracked_interfaces(
+              pid(),
+              svc_name :: String.t(),
+              svc_type :: String.t()
+            ) :: MapSet.t(non_neg_integer())
+
+  @optional_callbacks [dual_stack_tracked_interfaces: 3]
 end
