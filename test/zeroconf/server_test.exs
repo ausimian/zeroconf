@@ -1514,6 +1514,378 @@ defmodule Zeroconf.ServerTest do
     end
   end
 
+  describe "terminal backend events" do
+    test "repeated terminal failures under one long-lived owner retire refs, release the owner monitor, and skip backend.cancel/2" do
+      server = start_server()
+      err = Error.new(:collision, :late_collision)
+
+      # 1. Six consecutive terminal failures with no other handles held:
+      # each failure delivers once, empties registry + monitors, and never invokes cancel/2.
+      retired_refs =
+        for i <- 1..6 do
+          {ref, id} =
+            case rem(i, 3) do
+              0 ->
+                assert {:ok, ref, _svc} =
+                         Server.register_service(server,
+                           name: "Svc-#{i}",
+                           type: "_http._tcp",
+                           port: 4000 + i
+                         )
+
+                assert_receive {:mock_backend, {:register_service, _}}
+                {ref, i}
+
+              1 ->
+                assert {:ok, ref} = Server.browse_services(server, "_http._tcp")
+                assert_receive {:mock_backend, {:handle_allocated, :browse_services, id}}
+                {ref, id}
+
+              2 ->
+                assert {:ok, ref} = Server.watch_host(server, "host-#{i}.local")
+                assert_receive {:mock_backend, {:handle_allocated, :watch_host, id, _, _}}
+                {ref, id}
+            end
+
+          send(server, {:mock_terminal_event, id, {:error, err}})
+          assert_receive {:zeroconf, ^ref, {:error, ^err}}
+
+          state = :sys.get_state(server)
+          assert state.registry.refs == %{}
+          assert state.registry.backend_refs == %{}
+          assert state.registry.owners == %{}
+          assert state.registry.monitors == %{}
+          assert state.provisional_handoffs == %{}
+          assert state.provisional_monitors == %{}
+          assert state.backend_state.cancelled == []
+          assert state.backend_state.cancel_counts == %{}
+
+          ref
+        end
+
+      # Explicit cancel after terminal retirement returns :not_found without calling backend.cancel/2.
+      for ref <- retired_refs do
+        assert {:error, :not_found} = Zeroconf.cancel(server, ref)
+      end
+
+      refute_receive {:mock_backend, {:backend_cancel, _, _}}
+      assert :sys.get_state(server).backend_state.cancelled == []
+
+      # 2. Repeated terminal failures while the same owner holds 1 live handle:
+      # only the live handle and its single owner monitor remain.
+      assert {:ok, live_ref} = Server.browse_services(server, "_live._tcp")
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, live_id}}
+
+      for _ <- 1..5 do
+        assert {:ok, failing_ref} = Server.browse_services(server, "_fail._tcp")
+        assert_receive {:mock_backend, {:handle_allocated, :browse_services, failing_id}}
+        send(server, {:mock_terminal_event, failing_id, {:error, err}})
+        assert_receive {:zeroconf, ^failing_ref, {:error, ^err}}
+      end
+
+      state = :sys.get_state(server)
+      assert map_size(state.registry.refs) == 1
+      assert Map.has_key?(state.registry.refs, live_ref)
+      assert map_size(state.registry.owners) == 1
+      assert map_size(state.registry.monitors) == 1
+      assert state.backend_state.cancelled == []
+
+      inst = %Instance{name: "Alive", type: "_live._tcp", domain: "local", interface_index: 0}
+      send(server, {:mock_event, live_id, {:service_added, inst}})
+      assert_receive {:zeroconf, ^live_ref, {:service_added, ^inst}}
+
+      assert :ok = Zeroconf.cancel(server, live_ref)
+      assert_receive {:mock_backend, {:backend_cancel, ^live_id, 1}}
+      assert :sys.get_state(server).registry.refs == %{}
+      assert :sys.get_state(server).registry.monitors == %{}
+    end
+
+    test "retiring one of two handles keeps the shared owner monitor active for the live handle" do
+      server = start_server()
+      test_pid = self()
+
+      owner =
+        spawn(fn ->
+          loop = fn loop ->
+            receive do
+              {:zeroconf, _, _} = msg ->
+                send(test_pid, {:owner_received, msg})
+                loop.(loop)
+            end
+          end
+
+          loop.(loop)
+        end)
+
+      assert {:ok, ref1} = Server.browse_services(server, "_http._tcp", owner: owner)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id1}}
+
+      assert {:ok, ref2} = Server.browse_services(server, "_ssh._tcp", owner: owner)
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id2}}
+
+      err = Error.new(:daemon_error, :bad_subtype)
+      send(server, {:mock_terminal_event, id1, {:error, err}})
+      assert_receive {:owner_received, {:zeroconf, ^ref1, {:error, ^err}}}
+
+      state = :sys.get_state(server)
+      refute Map.has_key?(state.registry.refs, ref1)
+      assert Map.has_key?(state.registry.refs, ref2)
+      assert map_size(state.registry.owners) == 1
+      assert map_size(state.registry.monitors) == 1
+      refute_receive {:mock_backend, {:backend_cancel, ^id1, _}}
+
+      # Explicit cancel of already-retired ref1 returns :not_found without calling backend.cancel/2.
+      assert {:error, :not_found} = Zeroconf.cancel(server, ref1)
+      refute_receive {:mock_backend, {:backend_cancel, ^id1, _}}
+
+      # Handle 2 still receives events normally.
+      inst = %Instance{name: "SSH", type: "_ssh._tcp", domain: "local", interface_index: 1}
+      send(server, {:mock_event, id2, {:service_added, inst}})
+      assert_receive {:owner_received, {:zeroconf, ^ref2, {:service_added, ^inst}}}
+
+      # When owner exits, only handle 2 is cancelled via backend.cancel/2.
+      Process.exit(owner, :kill)
+      assert_receive {:mock_backend, {:backend_cancel, ^id2, 1}}
+      _ = :sys.get_state(server)
+      refute_receive {:mock_backend, {:backend_cancel, ^id1, _}}
+
+      final_state = :sys.get_state(server)
+      assert final_state.registry.refs == %{}
+      assert final_state.registry.backend_refs == %{}
+      assert final_state.registry.owners == %{}
+      assert final_state.registry.monitors == %{}
+    end
+
+    test "delivers terminal notification exactly once and drops duplicate or late events" do
+      server = start_server()
+
+      assert {:ok, ref} = Server.browse_services(server, "_http._tcp")
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id}}
+
+      inst = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 0}
+      err = Error.new(:daemon_error, :browse_failed)
+
+      # Single batch containing a live event, terminal error, duplicate terminal error, and late event.
+      send(
+        server,
+        {:mock_events,
+         [
+           {:event, id, {:service_added, inst}},
+           {:terminal_event, id, {:error, err}},
+           {:terminal_event, id, {:error, err}},
+           {:event, id, {:service_removed, inst}}
+         ]}
+      )
+
+      # Additional separate late messages after retirement.
+      send(server, {:mock_terminal_event, id, {:error, err}})
+      send(server, {:mock_event, id, :all_for_now})
+
+      assert_receive {:zeroconf, ^ref, {:service_added, ^inst}}
+      assert_receive {:zeroconf, ^ref, {:error, ^err}}
+
+      _ = :sys.get_state(server)
+      refute_receive {:zeroconf, ^ref, _}
+      refute_receive {:mock_backend, {:backend_cancel, ^id, _}}
+
+      assert {:error, :not_found} = Zeroconf.cancel(server, ref)
+      refute_receive {:mock_backend, {:backend_cancel, ^id, _}}
+    end
+
+    test "recoverable {:event, handle, {:error, err}} delivers error while leaving handle active, usable, and cancellable" do
+      server = start_server()
+
+      assert {:ok, svc_ref, _svc} =
+               Server.register_service(server, name: "Web", type: "_http._tcp", port: 4000)
+
+      assert_receive {:mock_backend, {:register_service, _}}
+
+      rec = %Record{name: "myalias.local", type: :txt, rdata: <<3, "a=1">>, ttl: 120}
+      assert {:ok, rec_ref} = Server.register_record(server, rec)
+      assert_receive {:mock_backend, {:register_record, ^rec, _}}
+
+      recoverable_err = Error.new(:daemon_error, :update_rejected)
+      send(server, {:mock_event, 1, {:error, recoverable_err}})
+      send(server, {:mock_event, 2, {:error, recoverable_err}})
+
+      assert_receive {:zeroconf, ^svc_ref, {:error, ^recoverable_err}}
+      assert_receive {:zeroconf, ^rec_ref, {:error, ^recoverable_err}}
+
+      # Handles remain tracked and usable for updates and subsequent events.
+      state = :sys.get_state(server)
+      assert Map.has_key?(state.registry.refs, svc_ref)
+      assert Map.has_key?(state.registry.refs, rec_ref)
+      assert map_size(state.registry.monitors) == 1
+
+      assert :ok = Server.update_service_txt(server, svc_ref, [{"v", "2"}])
+      assert_receive {:mock_backend, {:update_service_txt, 1, [{"v", "2"}]}}
+
+      assert :ok = Server.update_record(server, rec_ref, <<3, "a=2">>, ttl: 300)
+      assert_receive {:mock_backend, {:update_record, 2, <<3, "a=2">>, _}}
+
+      # Handles remain explicitly cancellable.
+      assert :ok = Zeroconf.cancel(server, svc_ref)
+      assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
+
+      assert :ok = Zeroconf.cancel(server, rec_ref)
+      assert_receive {:mock_backend, {:backend_cancel, 2, 1}}
+
+      final_state = :sys.get_state(server)
+      assert final_state.registry.refs == %{}
+      assert final_state.registry.monitors == %{}
+    end
+
+    test "terminal event arriving while handle is provisional delivers on ack and drops late events" do
+      server = start_server(pending_ops: [:browse_services])
+      live_owner = self()
+
+      browse_task =
+        Task.async(fn ->
+          Server.browse_services(server, "_http._tcp", [owner: live_owner], :infinity)
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok, _}}
+
+      inst = %Instance{name: "PreFail", type: "_http._tcp", domain: "local", interface_index: 0}
+      err = Error.new(:daemon_error, :bad_subtype)
+
+      # Queue completion, a live event, a terminal error, and a late event together so all
+      # are processed before the caller's :ack_handoff cast arrives.
+      :sys.suspend(server)
+      send(server, {:mock_pending_reply, tok, {:handle, "/browse/prov-term"}})
+      send(server, {:mock_event, "/browse/prov-term", {:service_added, inst}})
+      send(server, {:mock_terminal_event, "/browse/prov-term", {:error, err}})
+      send(server, {:mock_event, "/browse/prov-term", {:service_removed, inst}})
+      send(server, {:mock_terminal_event, "/browse/prov-term", {:error, err}})
+      :sys.resume(server)
+
+      assert {:ok, ref} = Task.await(browse_task, 1_000)
+
+      assert_receive {:zeroconf, ^ref, {:service_added, ^inst}}
+      assert_receive {:zeroconf, ^ref, {:error, ^err}}
+
+      state = :sys.get_state(server)
+      assert state.registry.refs == %{}
+      assert state.registry.backend_refs == %{}
+      assert state.registry.owners == %{}
+      assert state.registry.monitors == %{}
+      assert state.provisional_handoffs == %{}
+      assert state.provisional_monitors == %{}
+      refute_receive {:zeroconf, ^ref, _}
+      refute_receive {:mock_backend, {:backend_cancel, "/browse/prov-term", _}}
+
+      assert {:error, :not_found} = Zeroconf.cancel(server, ref)
+      refute_receive {:mock_backend, {:backend_cancel, "/browse/prov-term", _}}
+    end
+
+    test "terminal event arriving for an abandoned or unacked provisional handle delivers zero events and skips backend.cancel/2" do
+      err = Error.new(:daemon_error, :immediate_failure)
+
+      # 1. Caller abandons via abandon_call/2 after terminal event already retired the handle.
+      sync_server = start_server(watch_host_events: [{:terminal, {:error, err}}])
+      call_token = make_ref()
+      deadline = {:monotonic, System.monotonic_time(:millisecond) + 5_000, false}
+
+      assert {:zeroconf_handoff, ^call_token, {:ok, ref}} =
+               GenServer.call(
+                 sync_server,
+                 {:with_deadline_token, deadline, call_token,
+                  {:watch_host, "prov-abandon.local", [owner: self()]}},
+                 :infinity
+               )
+
+      assert_receive {:mock_backend, {:handle_allocated, :watch_host, sync_id, _, _}}
+
+      # Wait until MockBackend's scheduled terminal event has been processed while provisional.
+      pre_abandon = :sys.get_state(sync_server)
+      assert pre_abandon.registry.refs == %{}
+      assert pre_abandon.registry.monitors == %{}
+      assert map_size(pre_abandon.provisional_handoffs) == 1
+      refute_receive {:zeroconf, ^ref, _}
+
+      # Caller abandons -> provisional entry cleared, zero messages delivered, no backend.cancel/2.
+      assert :ok = Server.abandon_call(sync_server, call_token)
+
+      post_abandon = :sys.get_state(sync_server)
+      assert post_abandon.registry.refs == %{}
+      assert post_abandon.registry.monitors == %{}
+      assert post_abandon.provisional_handoffs == %{}
+      assert post_abandon.provisional_monitors == %{}
+      refute_receive {:zeroconf, ^ref, _}
+      refute_receive {:mock_backend, {:backend_cancel, ^sync_id, _}}
+
+      # 2. Distinct caller crashes without acking after terminal event already retired the handle.
+      live_owner = self()
+      crash_server = start_server(watch_host_events: [{:terminal, {:error, err}}])
+
+      {unacked_caller, caller_mon} =
+        spawn_monitor(fn ->
+          {:zeroconf_handoff, _tok, {:ok, _ref}} =
+            GenServer.call(
+              crash_server,
+              {:with_deadline, :infinity, {:watch_host, "prov-crash.local", [owner: live_owner]}},
+              :infinity
+            )
+
+          # Let the server process the terminal event before exiting unacked.
+          _ = :sys.get_state(crash_server)
+          :ok
+        end)
+
+      assert_receive {:mock_backend, {:handle_allocated, :watch_host, crash_id, _, _}}
+      assert_receive {:DOWN, ^caller_mon, :process, ^unacked_caller, :normal}
+
+      post_crash = :sys.get_state(crash_server)
+      assert post_crash.registry.refs == %{}
+      assert post_crash.registry.monitors == %{}
+      assert post_crash.provisional_handoffs == %{}
+      assert post_crash.provisional_monitors == %{}
+      refute_receive {:zeroconf, _, _}
+      refute_receive {:mock_backend, {:backend_cancel, ^crash_id, _}}
+    end
+
+    @tag :capture_log
+    test "daemon disconnect {:stop, ...} with {:terminal_event, ...} flushes to both active and provisional handles" do
+      Process.flag(:trap_exit, true)
+      server = start_server(pending_ops: [:browse_services])
+      mon = Process.monitor(server)
+      live_owner = self()
+
+      # Create one committed active handle via register_service (sync) and one provisional browse handle (async).
+      assert {:ok, active_ref, _svc} =
+               Server.register_service(server, name: "Active", type: "_http._tcp", port: 4000)
+
+      assert_receive {:mock_backend, {:register_service, _}}
+
+      browse_task =
+        Task.async(fn ->
+          Server.browse_services(server, "_http._tcp", [owner: live_owner], :infinity)
+        end)
+
+      assert_receive {:mock_backend, {:pending_started, :browse_services, tok, _}}
+      disconnect_err = Error.new(:disconnected, :eof)
+
+      :sys.suspend(server)
+      send(server, {:mock_pending_reply, tok, {:handle, "/browse/stop-term"}})
+
+      send(
+        server,
+        {:mock_stop, {:disconnected, :eof},
+         [
+           {:terminal_event, 1, {:error, disconnect_err}},
+           {:terminal_event, "/browse/stop-term", {:error, disconnect_err}}
+         ]}
+      )
+
+      :sys.resume(server)
+
+      assert {:ok, prov_ref} = Task.await(browse_task, 1_000)
+      assert_receive {:zeroconf, ^active_ref, {:error, ^disconnect_err}}
+      assert_receive {:zeroconf, ^prov_ref, {:error, ^disconnect_err}}
+      assert_receive {:DOWN, ^mon, :process, ^server, {:disconnected, :eof}}
+    end
+  end
+
   defp wait_until(pred, attempts \\ 50)
   defp wait_until(_pred, 0), do: flunk("condition not met in time")
 

@@ -95,7 +95,8 @@ defmodule Zeroconf do
   Cancels any registration, browser, or watcher handle created on `server`.
 
   Returns `:ok` on the first cancellation and `{:error, :not_found}` if `ref`
-  is unknown or has already been cancelled.
+  is unknown, has already been cancelled, or was retired after a terminal
+  backend event.
   """
   @spec cancel(server(), ref()) :: :ok | {:error, :not_found}
   def cancel(server, ref) do

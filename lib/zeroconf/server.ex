@@ -65,6 +65,7 @@ defmodule Zeroconf.Server do
 
   @type provisional_handoff :: %{
           ref: reference(),
+          owner: pid(),
           mon_ref: reference(),
           buffered_events: [Backend.event()]
         }
@@ -125,7 +126,8 @@ defmodule Zeroconf.Server do
   Cancels any registration, browser, or watcher identified by `ref`.
 
   Returns `:ok` on the first cancellation and `{:error, :not_found}` for
-  unknown or already-cancelled refs without mutating server state.
+  unknown, already-cancelled, or terminally retired refs without mutating
+  server state.
   """
   @spec cancel(GenServer.server(), reference(), timeout()) :: :ok | {:error, :not_found}
   def cancel(server, ref, call_timeout \\ @default_call_timeout) do
@@ -540,9 +542,10 @@ defmodule Zeroconf.Server do
       :error ->
         {:noreply, state}
 
-      {%{ref: ref, mon_ref: mon_ref, buffered_events: buffered_events}, next_handoffs} ->
+      {%{ref: ref, owner: owner, mon_ref: mon_ref, buffered_events: buffered_events},
+       next_handoffs} ->
         Process.demonitor(mon_ref, [:flush])
-        flush_buffered_events(state.registry, ref, buffered_events)
+        send_buffered_events(owner, ref, reverse_list(buffered_events, []))
 
         {:noreply,
          %{
@@ -1216,7 +1219,7 @@ defmodule Zeroconf.Server do
           caller_mon = Process.monitor(caller_pid)
 
           {handoff_token, handoff_state} =
-            register_provisional_handoff(tracked_state, ref, caller_mon, call_token)
+            register_provisional_handoff(tracked_state, ref, owner, caller_mon, call_token)
 
           {:reply, {:zeroconf_handoff, handoff_token, public_reply}, handoff_state}
         else
@@ -1419,6 +1422,19 @@ defmodule Zeroconf.Server do
     process_backend_events(rest, next_state)
   end
 
+  defp process_backend_events([{:terminal_event, backend_ref, payload} | rest], state) do
+    next_state =
+      case Registry.lookup_by_backend_ref(state.registry, backend_ref) do
+        {:ok, %{ref: ref, owner: owner}} ->
+          retire_terminal_handle(state, ref, owner, payload)
+
+        :error ->
+          state
+      end
+
+    process_backend_events(rest, next_state)
+  end
+
   defp process_backend_events([{:pending_reply, token, result} | rest], state) do
     next_state = complete_pending(state, token, result)
     process_backend_events(rest, next_state)
@@ -1600,7 +1616,7 @@ defmodule Zeroconf.Server do
        )
        when caller_pid !== owner or call_token != nil do
     {handoff_token, handoff_state} =
-      register_provisional_handoff(tracked_state, ref, caller_mon, call_token)
+      register_provisional_handoff(tracked_state, ref, owner, caller_mon, call_token)
 
     GenServer.reply(from, {:zeroconf_handoff, handoff_token, public_reply})
     handoff_state
@@ -1618,9 +1634,9 @@ defmodule Zeroconf.Server do
     tracked_state
   end
 
-  defp register_provisional_handoff(state, ref, caller_mon, call_token) do
+  defp register_provisional_handoff(state, ref, owner, caller_mon, call_token) do
     handoff_token = if call_token == nil, do: make_ref(), else: call_token
-    entry = %{ref: ref, mon_ref: caller_mon, buffered_events: []}
+    entry = %{ref: ref, owner: owner, mon_ref: caller_mon, buffered_events: []}
 
     next_state = %{
       state
@@ -1629,6 +1645,22 @@ defmodule Zeroconf.Server do
     }
 
     {handoff_token, next_state}
+  end
+
+  defp retire_terminal_handle(state, ref, owner, payload) do
+    routed_state = route_or_buffer_event(state, ref, owner, payload)
+
+    case Registry.cancel(routed_state.registry, ref) do
+      {:ok, entry, action, next_registry} ->
+        if action == :demonitor do
+          Process.demonitor(entry.mon_ref, [:flush])
+        end
+
+        %{routed_state | registry: next_registry}
+
+      :error ->
+        routed_state
+    end
   end
 
   defp route_or_buffer_event(
@@ -1653,18 +1685,6 @@ defmodule Zeroconf.Server do
     end
   end
 
-  defp flush_buffered_events(_registry, _ref, []), do: :ok
-
-  defp flush_buffered_events(registry, ref, buffered_events) do
-    case Registry.lookup_by_ref(registry, ref) do
-      {:ok, %{owner: owner}} ->
-        send_buffered_events(owner, ref, reverse_list(buffered_events, []))
-
-      :error ->
-        :ok
-    end
-  end
-
   defp send_buffered_events(_owner, _ref, []), do: :ok
 
   defp send_buffered_events(owner, ref, [payload | rest]) do
@@ -1676,24 +1696,24 @@ defmodule Zeroconf.Server do
     if map_size(handoffs) == 0 do
       state
     else
-      do_flush_all_provisional_handoffs(:maps.keys(handoffs), handoffs, state.registry)
+      do_flush_all_provisional_handoffs(:maps.keys(handoffs), handoffs)
       %{state | provisional_handoffs: %{}, provisional_monitors: %{}}
     end
   end
 
-  defp do_flush_all_provisional_handoffs([], _handoffs, _registry), do: :ok
+  defp do_flush_all_provisional_handoffs([], _handoffs), do: :ok
 
-  defp do_flush_all_provisional_handoffs([token | rest], handoffs, registry) do
+  defp do_flush_all_provisional_handoffs([token | rest], handoffs) do
     case Map.fetch(handoffs, token) do
-      {:ok, %{ref: ref, mon_ref: mon_ref, buffered_events: buffered_events}} ->
+      {:ok, %{ref: ref, owner: owner, mon_ref: mon_ref, buffered_events: buffered_events}} ->
         Process.demonitor(mon_ref, [:flush])
-        flush_buffered_events(registry, ref, buffered_events)
+        send_buffered_events(owner, ref, reverse_list(buffered_events, []))
 
       :error ->
         :ok
     end
 
-    do_flush_all_provisional_handoffs(rest, handoffs, registry)
+    do_flush_all_provisional_handoffs(rest, handoffs)
   end
 
   defp drop_provisional_handoffs_for_entries(state, []), do: state
