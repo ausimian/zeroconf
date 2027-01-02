@@ -86,11 +86,11 @@ defmodule Zeroconf.Stream do
     * `:domain` — domain to browse (default `"local"`).
     * `:interface_index` — network interface index (`0` for all interfaces),
       default `0`.
-    * `:subtype` — optional portable single DNS-SD subtype label (for example
-      `"_admin"`). Pass the base service type as `type` rather than native
-      Avahi (`"_admin._sub._http._tcp"`) or Bonjour (`"_http._tcp,_admin"`)
-      subtype syntax; emitted `%Zeroconf.Instance{}` structs always carry the
-      base service `type`.
+    * `:subtype` — optional portable single DNS-SD subtype label starting with
+      `"_"` (`3..63` bytes, for example `"_admin"`). Pass the base service type
+      as `type` rather than native Avahi (`"_admin._sub._http._tcp"`) or
+      Bonjour (`"_http._tcp,_admin"`) subtype syntax; emitted
+      `%Zeroconf.Instance{}` structs always carry the base service `type`.
     * `:timeout` — absolute deadline in milliseconds (`0..0xFFFF_FFFF`) or
       `:infinity` (default `:infinity`).
   """

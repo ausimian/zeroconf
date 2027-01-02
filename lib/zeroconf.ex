@@ -163,7 +163,8 @@ defmodule Zeroconf do
     * `:type` (required) — service type (for example `"_http._tcp"`).
     * `:port` (required) — TCP/UDP port (`0..65535`).
     * `:txt` — RFC 6763 TXT entry list (default `[]`).
-    * `:subtypes` — list of subtype labels (default `[]`).
+    * `:subtypes` — list of portable single DNS-SD subtype labels starting with
+      `"_"` (`3..63` bytes each; default `[]`).
     * `:domain` — domain (default `"local"`).
     * `:host` — optional target hostname (default `nil`).
     * `:interface_index` — network interface index (default `0`).
@@ -296,9 +297,9 @@ defmodule Zeroconf do
     * `:domain` — domain to browse (default `"local"`).
     * `:interface_index` — network interface index (`0` for all interfaces),
       default `0`.
-    * `:subtype` — optional portable single DNS-SD subtype label (for example
-      `"_admin"`), `1..63` bytes with no `.`, `,`, whitespace, or ASCII control
-      bytes.
+    * `:subtype` — optional portable single DNS-SD subtype label starting with
+      `"_"` (for example `"_admin"`), `3..63` bytes with no `.`, `,`, `\\`,
+      whitespace, or ASCII control bytes.
     * `:timeout` — absolute deadline in milliseconds (`0..0xFFFF_FFFF`) or
       `:infinity` (default `:infinity`).
     * `:into` — optional recipient `pid()` opting into immediate `{ref, event}`

@@ -2367,7 +2367,18 @@ defmodule Zeroconf.StreamTest do
     test "validates :subtype and embedded native subtype syntax in type eagerly without calling backend" do
       server = start_server()
 
-      for bad_subtype <- [nil, "", 123, "_admin._sub._zctest._tcp", ",_admin", "_a._b"] do
+      for bad_subtype <- [
+            nil,
+            "",
+            123,
+            "admin",
+            "_",
+            "_a",
+            "_admin\\",
+            "_admin._sub._zctest._tcp",
+            ",_admin",
+            "_a._b"
+          ] do
         err =
           assert_raise Error, fn ->
             ZStream.browse_services(server, "_zctest._tcp", subtype: bad_subtype)
@@ -2388,7 +2399,12 @@ defmodule Zeroconf.StreamTest do
       assert dup_err.reason == :invalid_option
       assert dup_err.detail == {:duplicate_option, :subtype}
 
-      for bad_type <- ["_admin._sub._zctest._tcp", "_zctest._tcp,_admin"] do
+      for bad_type <- [
+            "_admin._sub._zctest._tcp",
+            "_admin._SUB._http._tcp.",
+            ~S(_admin.\095sub._http._tcp),
+            "_zctest._tcp,_admin"
+          ] do
         err =
           assert_raise Error, fn ->
             ZStream.browse_services(server, bad_type)
@@ -2399,6 +2415,12 @@ defmodule Zeroconf.StreamTest do
       end
 
       refute_receive {:mock_backend, {:browse_services, _, _}}
+
+      # Legitimate base service types whose first label is _sub are accepted
+      for service_type <- ["_sub._tcp", "_SuB._udp."] do
+        assert [] == ZStream.browse_services(server, service_type, timeout: 20) |> Enum.to_list()
+        assert_receive {:mock_backend, {:browse_services, ^service_type, _}}
+      end
     end
   end
 end

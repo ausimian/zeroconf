@@ -224,9 +224,9 @@ defmodule Zeroconf.Server do
     * `:domain` — domain to browse (default `"local"`).
     * `:interface_index` — network interface index (`0` for all interfaces),
       default `0`.
-    * `:subtype` — optional portable single DNS-SD subtype label (for example
-      `"_admin"`). Forwarded to `c:Zeroconf.Backend.browse_services/3` when
-      present and omitted otherwise.
+    * `:subtype` — optional portable single DNS-SD subtype label starting with
+      `"_"` (`3..63` bytes, for example `"_admin"`). Forwarded to
+      `c:Zeroconf.Backend.browse_services/3` when present and omitted otherwise.
     * `:timeout` — absolute deadline in milliseconds (`0..0xFFFF_FFFF`) or
       `:infinity` (default `:infinity`).
     * `:owner` — monitored owner process (default `self()`).

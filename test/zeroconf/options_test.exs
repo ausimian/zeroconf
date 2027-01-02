@@ -440,7 +440,7 @@ defmodule Zeroconf.OptionsTest do
   describe "browse_services :subtype and base type validation" do
     test "accepts valid single-label :subtype and omits :subtype when not provided" do
       caller = self()
-      max_label = String.duplicate("a", 63)
+      max_label = "_" <> String.duplicate("a", 62)
 
       assert {:ok, ^caller, [domain: "local", interface_index: 0, timeout: :infinity]} =
                Options.parse_browse_services_opts([], caller)
@@ -451,7 +451,7 @@ defmodule Zeroconf.OptionsTest do
       assert {:stream, {:ok, [domain: "local", interface_index: 0, timeout: :infinity]}} ==
                Options.parse_public_browse_services_opts([])
 
-      for label <- ["_admin", "_printer", max_label] do
+      for label <- ["_ab", "_admin", "_printer", max_label] do
         assert :ok == Options.validate_subtype(label)
 
         assert {:ok, ^caller,
@@ -482,13 +482,18 @@ defmodule Zeroconf.OptionsTest do
 
     test "rejects invalid and duplicate :subtype values and enforces identical rules on register_service :subtypes" do
       caller = self()
-      too_long = String.duplicate("a", 64)
+      too_long = "_" <> String.duplicate("a", 63)
 
       invalid_labels = [
         nil,
         "",
         123,
         :_admin,
+        "admin",
+        "_",
+        "_a",
+        "_admin\\",
+        ~S(_admin\095sub),
         "_admin._sub._zctest._tcp",
         ",_admin",
         "_a._b",
@@ -498,8 +503,8 @@ defmodule Zeroconf.OptionsTest do
         "_admin\t",
         "_admin\n",
         "_admin\r",
-        <<0, "admin">>,
-        <<"admin", 0x7F>>,
+        <<0, "_admin">>,
+        <<"_admin", 0x7F>>,
         too_long
       ]
 
@@ -596,7 +601,15 @@ defmodule Zeroconf.OptionsTest do
     end
 
     test "validate_browse_service_type/1 accepts base service types and rejects embedded native subtype syntax" do
-      for valid <- ["_http._tcp", "_zctest._tcp", "_http._udp", "_http._tcp.", "_foo_sub._tcp"] do
+      for valid <- [
+            "_http._tcp",
+            "_zctest._tcp",
+            "_http._udp",
+            "_http._tcp.",
+            "_foo_sub._tcp",
+            "_sub._tcp",
+            "_SuB._udp."
+          ] do
         assert :ok == Options.validate_browse_service_type(valid)
       end
 
@@ -607,9 +620,10 @@ defmodule Zeroconf.OptionsTest do
             :_http,
             "_admin._sub._http._tcp",
             "_admin._sub._zctest._tcp",
+            "_admin._SUB._http._tcp.",
             "_admin._SUB._zctest._tcp",
-            "_sub._http._tcp",
             "_admin._sub",
+            ~S(_admin.\095sub._http._tcp),
             "_http._tcp,_admin",
             "_zctest._tcp,_admin",
             "_http._tcp ",

@@ -242,9 +242,10 @@ defmodule Zeroconf.Backend do
 
   ## Subtype filtering contract
 
-  When `:subtype` is present in `opts`, it is a validated single DNS-SD subtype
-  label (for example `"_admin"`). Backends must encode it using their native
-  daemon syntax:
+  When `:subtype` is present in `opts`, it is a validated portable single
+  DNS-SD subtype label starting with `"_"` (`3..63` bytes, for example
+  `"_admin"`, containing no `.`, `,`, `\\`, whitespace, or ASCII control
+  bytes). Backends must encode it using their native daemon syntax:
 
     * Avahi (`zeroconf_avahi`) — `"\#{subtype}._sub.\#{type}"`
     * Bonjour (`zeroconf_bonjour`) — `"\#{type},\#{subtype}"`

@@ -289,7 +289,8 @@ continuous discovery watch):
 
 `browse_services/3` accepts the base service type (such as `"_http._tcp"`) and
 an optional portable `subtype:` filter carrying a single DNS-SD subtype label
-(such as `"_admin"`, validated with the same single-label rules as
+starting with `"_"` (`3..63` bytes with no `.`, `,`, `\`, whitespace, or ASCII
+control bytes, such as `"_admin"`, validated with the same single-label rules as
 `register_service/2` `:subtypes`; native Avahi `"_admin._sub._http._tcp"` and
 Bonjour `"_http._tcp,_admin"` wire syntax is rejected up front). Backends
 encode `:subtype` using their native daemon syntax and always emit

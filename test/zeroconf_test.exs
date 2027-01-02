@@ -986,13 +986,36 @@ defmodule ZeroconfTest do
       assert_receive {:mock_backend, {:browse_services, "_zctest._tcp", plain_opts}}
       refute Keyword.has_key?(plain_opts, :subtype)
       assert :ok = Zeroconf.cancel(zc, plain_ref)
+
+      # 4. Legitimate base service types whose first label is _sub work in stream and into: pid modes
+      for service_type <- ["_sub._tcp", "_SuB._udp."] do
+        assert [{:service_added, ^inst}] =
+                 Zeroconf.browse_services(zc, service_type, timeout: 500) |> Enum.take(1)
+
+        assert_receive {:mock_backend, {:browse_services, ^service_type, _}}
+
+        assert {:ok, sub_type_ref} = Zeroconf.browse_services(zc, service_type, into: self())
+        assert_receive {:mock_backend, {:browse_services, ^service_type, _}}
+        assert :ok = Zeroconf.cancel(zc, sub_type_ref)
+      end
     end
 
     test "rejects invalid :subtype and embedded native subtype syntax before touching backend" do
       {:ok, zc} = Zeroconf.start_link(backend: MockBackend, backend_opts: [notify: self()])
       assert_receive {:mock_backend, {:backend_init, _}}
 
-      for bad_subtype <- [nil, "", 123, "_admin._sub._zctest._tcp", ",_admin", "_a._b"] do
+      for bad_subtype <- [
+            nil,
+            "",
+            123,
+            "admin",
+            "_",
+            "_a",
+            "_admin\\",
+            "_admin._sub._zctest._tcp",
+            ",_admin",
+            "_a._b"
+          ] do
         err =
           assert_raise Error, fn ->
             Zeroconf.browse_services(zc, "_zctest._tcp", subtype: bad_subtype)
@@ -1005,7 +1028,12 @@ defmodule ZeroconfTest do
                  Zeroconf.browse_services(zc, "_zctest._tcp", subtype: bad_subtype, into: self())
       end
 
-      for bad_type <- ["_admin._sub._zctest._tcp", "_zctest._tcp,_admin"] do
+      for bad_type <- [
+            "_admin._sub._zctest._tcp",
+            "_admin._SUB._http._tcp.",
+            ~S(_admin.\095sub._http._tcp),
+            "_zctest._tcp,_admin"
+          ] do
         err =
           assert_raise Error, fn ->
             Zeroconf.browse_services(zc, bad_type)

@@ -3361,7 +3361,18 @@ defmodule Zeroconf.ServerTest do
     test "rejects invalid :subtype and embedded native subtype syntax in type before touching backend" do
       server = start_server()
 
-      for bad_subtype <- [nil, "", 123, "_admin._sub._zctest._tcp", ",_admin", "_a._b"] do
+      for bad_subtype <- [
+            nil,
+            "",
+            123,
+            "admin",
+            "_",
+            "_a",
+            "_admin\\",
+            "_admin._sub._zctest._tcp",
+            ",_admin",
+            "_a._b"
+          ] do
         assert {:error, %Error{reason: :invalid_option, detail: {:subtype, ^bad_subtype}}} =
                  Server.browse_services(server, "_zctest._tcp", subtype: bad_subtype)
       end
@@ -3372,12 +3383,24 @@ defmodule Zeroconf.ServerTest do
                  subtype: "_printer"
                )
 
-      for bad_type <- ["_admin._sub._zctest._tcp", "_zctest._tcp,_admin"] do
+      for bad_type <- [
+            "_admin._sub._zctest._tcp",
+            "_admin._SUB._http._tcp.",
+            ~S(_admin.\095sub._http._tcp),
+            "_zctest._tcp,_admin"
+          ] do
         assert {:error, %Error{reason: :invalid_option, detail: {:type, ^bad_type}}} =
                  Server.browse_services(server, bad_type)
       end
 
       refute_receive {:mock_backend, {:browse_services, _, _}}
+
+      # Legitimate base service types whose first label is _sub are accepted
+      for service_type <- ["_sub._tcp", "_SuB._udp."] do
+        assert {:ok, ref} = Server.browse_services(server, service_type)
+        assert_receive {:mock_backend, {:browse_services, ^service_type, _}}
+        assert :ok = Server.cancel(server, ref)
+      end
     end
   end
 
