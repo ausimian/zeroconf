@@ -50,6 +50,26 @@ defmodule Zeroconf do
   @type address :: Service.address()
 
   @typedoc """
+  Public registration event payloads delivered as `{ref, event}` messages to
+  the monitored `:owner` process of an established registration handle returned
+  by `register_service/2`, `register_alias/4`, or `register_record/3`.
+
+    * `{:service_renamed, %Zeroconf.Service{}}` — emitted when an established
+      service registered with `auto_rename: true` is renamed after a late mDNS
+      conflict. The struct carries the updated effective `name` while the
+      original `ref` stays active and usable for `update_service_txt/3`,
+      further late renames, and `cancel/2`.
+    * `{:error, %Zeroconf.Error{}}` — emitted on asynchronous registration
+      errors. A late post-establishment conflict with `auto_rename: false`
+      delivers `{ref, {:error, %Zeroconf.Error{reason: :collision}}}` once and
+      retires the handle (subsequent `update_service_txt/3` and `cancel/2`
+      return `{:error, :not_found}`).
+  """
+  @type registration_event ::
+          {:service_renamed, Service.t()}
+          | {:error, Error.t()}
+
+  @typedoc """
   Public continuous discovery event payloads delivered by `browse_services/3`,
   `browse_service_types/2`, `browse_domains/2`, and `watch_record/4`.
 
@@ -147,9 +167,24 @@ defmodule Zeroconf do
     * `:domain` — domain (default `"local"`).
     * `:host` — optional target hostname (default `nil`).
     * `:interface_index` — network interface index (default `0`).
-    * `:auto_rename` — allow daemon conflict renaming (default `false`;
-      collisions return `{:error, :collision}`).
+    * `:auto_rename` — allow daemon conflict renaming (default `false`).
     * `:owner` — monitored owner process (default `self()`).
+
+  ## Conflict and rename semantics
+
+    * With `auto_rename: false` (default): an initial conflict returns
+      `{:error, :collision}`. If a late mDNS conflict occurs after registration
+      has already been established, the backend retires the registration and
+      delivers `{ref, {:error, %Zeroconf.Error{reason: :collision}}}` once to
+      `:owner`, after which `update_service_txt/3` and `cancel/2` return
+      `{:error, :not_found}`.
+    * With `auto_rename: true`: an initial conflict during registration renames
+      transparently and returns `{:ok, ref, %Zeroconf.Service{name: new_name, ...}}`.
+      If a late mDNS conflict renames the service after establishment, `:owner`
+      receives `{ref, {:service_renamed, %Zeroconf.Service{}}}` carrying the
+      updated `%Zeroconf.Service{}` with the new effective `name`, while the
+      original `ref` stays active and usable for `update_service_txt/3`,
+      further late renames, and `cancel/2`.
   """
   @spec register_service(server(), keyword()) ::
           {:ok, ref(), Service.t()} | {:error, Backend.publish_error()}

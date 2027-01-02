@@ -62,6 +62,12 @@ defmodule Zeroconf.Backend do
   @typedoc """
   Internal backend event payloads emitted from `c:handle_info/2`.
 
+  `:service_renamed` is emitted for an established `c:register_service/2`
+  handle created with `auto_rename: true` when the daemon resolves a late
+  post-establishment mDNS conflict by assigning a new service name. The
+  payload carries the updated `%Zeroconf.Service{}` struct while keeping the
+  underlying handle active.
+
   `:all_for_now` and `:done` are used internally for finite host/record
   resolution (`Zeroconf.resolve_host/3`, `Zeroconf.query_record/4`) and are
   suppressed by `Zeroconf.Server` for public continuous discovery
@@ -73,6 +79,7 @@ defmodule Zeroconf.Backend do
   @type event ::
           {:service_added, Instance.t()}
           | {:service_removed, Instance.t()}
+          | {:service_renamed, Service.t()}
           | {:service_type_added, String.t(), String.t(), non_neg_integer()}
           | {:service_type_removed, String.t(), String.t(), non_neg_integer()}
           | {:domain_added, String.t(), non_neg_integer()}
@@ -113,13 +120,17 @@ defmodule Zeroconf.Backend do
   Event emitted by `c:handle_info/2` for active handles or pending requests.
 
     * `{:event, handle, event}` — non-terminal event delivered to the owning
-      process as `{ref, event}` while keeping `handle` active and
-      usable. Use `{:event, handle, {:error, %Zeroconf.Error{}}}` for
+      process as `{ref, event}` while keeping `handle` active and usable. Use
+      `{:event, handle, {:service_renamed, %Zeroconf.Service{}}}` when an
+      established service registered with `auto_rename: true` is renamed after
+      a late conflict, and `{:event, handle, {:error, %Zeroconf.Error{}}}` for
       recoverable errors (for example an asynchronous `update_record` rejection
       that leaves the underlying registration handle alive).
     * `{:terminal_event, handle, event}` — final event for a handle that the
       backend or daemon has permanently retired (for example a late name
-      collision or a failed browse/watch). `event` must be a terminal payload
+      collision with `auto_rename: false`, where `event` is
+      `{:error, %Zeroconf.Error{reason: :collision, ...}}`, or a failed
+      browse/watch). `event` must be a terminal payload
       (`{:error, %Zeroconf.Error{}}` for failures, or `:done` for finite host
       and record queries). `Zeroconf.Server` delivers `{ref, event}` at most
       once to the owner (suppressing `:done` on public continuous discovery
@@ -155,6 +166,20 @@ defmodule Zeroconf.Backend do
   `:auto_rename`, and `:deadline` (`t:deadline/0`). May return
   `{:pending, token, state}` and complete asynchronously via
   `{:pending_reply, token, result}` from `c:handle_info/2`.
+
+  ## Conflict and rename semantics
+
+    * `auto_rename: false` (default) — an initial conflict fails registration
+      with `{:error, :collision, state}` (or `{:pending_reply, token, {:error, :collision}}`).
+      A late post-establishment conflict must retire `handle` and emit
+      `{:terminal_event, handle, {:error, %Zeroconf.Error{reason: :collision, ...}}}`.
+    * `auto_rename: true` — an initial conflict renames transparently and
+      completes with `{:ok, handle, %Zeroconf.Service{name: new_name, ...}, state}`
+      (or `{:pending_reply, token, {:service_registered, handle, %Zeroconf.Service{name: new_name, ...}}}`).
+      A late post-establishment conflict must keep `handle` active (usable for
+      `c:update_service_txt/3`, further late renames, and `c:cancel/2`) and emit
+      `{:event, handle, {:service_renamed, %Zeroconf.Service{}}}` carrying the
+      updated service struct with the new effective `name`.
   """
   @callback register_service(opts :: keyword(), state()) ::
               {:ok, handle(), Service.t(), state()}
