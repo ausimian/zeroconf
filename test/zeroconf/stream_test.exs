@@ -20,6 +20,15 @@ defmodule Zeroconf.StreamTest do
     pid
   end
 
+  defp refute_event(timeout \\ 100) do
+    receive do
+      {ref, _event} = msg when is_reference(ref) ->
+        flunk("Unexpected event message: #{inspect(msg)}")
+    after
+      timeout -> :ok
+    end
+  end
+
   describe "resolve_host/3" do
     test "is lazy and only calls watch_host when enumerated" do
       server = start_server()
@@ -87,7 +96,7 @@ defmodule Zeroconf.StreamTest do
                |> Enum.take(1)
 
       assert_receive {:mock_backend, {:backend_cancel, 1, 1}}
-      refute_receive {:zeroconf, _, _}
+      refute_event()
     end
 
     test "yields empty list on timeout without raising and cleans up server state" do
@@ -402,7 +411,7 @@ defmodule Zeroconf.StreamTest do
       refute_receive {:mock_backend, {:watch_host, _, _}}
       refute_receive {:mock_backend, {:watch_record, _, _, _}}
       refute_receive {:mock_backend, {:handle_allocated, _, _}}
-      refute_receive {:zeroconf, _, _}
+      refute_event()
     end
 
     test "suspended async backend watch_host and watch_record return promptly and leave no orphaned watches" do
@@ -430,7 +439,7 @@ defmodule Zeroconf.StreamTest do
       assert MapSet.size(state.backend_state.active) == 0
 
       refute_receive {:mock_backend, {:pending_started, _, _, _}}
-      refute_receive {:zeroconf, _, _}
+      refute_event()
     end
 
     test "tight timeout racing with immediate watch_host and watch_record setup never leaks watches or delivers stray events" do
@@ -456,7 +465,7 @@ defmodule Zeroconf.StreamTest do
       assert state.provisional_handoffs == %{}
       assert state.provisional_monitors == %{}
       assert MapSet.size(state.backend_state.active) == 0
-      refute_receive {:zeroconf, _, _}
+      refute_event()
     end
 
     test "slow synchronous watch_host and watch_record exceeding stream timeout return promptly, cancel once, and leave registry empty" do
@@ -487,7 +496,7 @@ defmodule Zeroconf.StreamTest do
       assert state.provisional_handoffs == %{}
       assert state.provisional_monitors == %{}
       assert MapSet.size(state.backend_state.active) == 0
-      refute_receive {:zeroconf, _, _}
+      refute_event()
     end
 
     test "delayed ack with blocked server during cleanup returns within deadline and delivers zero stray events for resolve_host and query_record" do
@@ -1340,6 +1349,83 @@ defmodule Zeroconf.StreamTest do
       end
 
       assert [] == Task.await(relay_task, 1_000)
+      assert_clean_server!(relay_server)
+    end
+
+    test "selective receives leave unrelated {other_ref, value} and subscription messages untouched" do
+      ip = {192, 168, 20, 1}
+      rec = %Record{name: "select.local", type: :txt, rdata: <<3, "s=1">>}
+      inst = %Instance{name: "Keep", type: "_http._tcp", domain: "local", interface_index: 0}
+
+      server =
+        start_server(
+          watch_host_events: [{:address_added, ip, 0}, :done],
+          watch_record_events: [{:record_added, rec}, :done]
+        )
+
+      # 1. Enumerator mailbox retains Task replies and active subscription events across consumption & teardown.
+      host_task =
+        Task.async(fn ->
+          {:ok, sub_ref} = Server.browse_services(server, "_http._tcp")
+          task_ref = make_ref()
+          send(self(), {task_ref, :task_result})
+          send(self(), {sub_ref, {:service_added, inst}})
+
+          ips = ZStream.resolve_host(server, "select.local", timeout: 500) |> Enum.to_list()
+
+          recs =
+            ZStream.query_record(server, "select.local", :txt, timeout: 500) |> Enum.to_list()
+
+          assert_receive {^task_ref, :task_result}, 100
+          assert_receive {^sub_ref, {:service_added, ^inst}}, 100
+          assert :ok = Server.cancel(server, sub_ref)
+          assert {:messages, []} = Process.info(self(), :messages)
+          {ips, recs}
+        end)
+
+      assert {[^ip], [^rec]} = Task.await(host_task, 1_000)
+
+      # 2. Relay process itself ignores unrelated {other_ref, value} messages while forwarding {^ref, event}.
+      relay_server = start_server()
+      other_ref = make_ref()
+      test_pid = self()
+
+      relay_task =
+        Task.async(fn ->
+          ZStream.resolve_host(relay_server, "relay-pin.local", timeout: 500)
+          |> Stream.each(fn addr -> send(test_pid, {:enumerated, addr}) end)
+          |> Enum.to_list()
+        end)
+
+      assert_receive {:mock_backend,
+                      {:handle_allocated, :watch_host, relay_handle, "relay-pin.local", _}},
+                     500
+
+      [%{owner: relay_pid}] = :sys.get_state(relay_server).registry.refs |> Map.values()
+
+      # Wait until relay is parked in receive, deliver an unrelated {other_ref, :ignore_me} first,
+      # then send a real address event and verify the unrelated message remains untouched.
+      wait_until(fn ->
+        Process.info(relay_pid, :status) == {:status, :waiting}
+      end)
+
+      send(relay_pid, {other_ref, :ignore_me})
+
+      wait_until(fn ->
+        {:messages, msgs} = Process.info(relay_pid, :messages)
+        {other_ref, :ignore_me} in msgs
+      end)
+
+      send(relay_server, {:mock_event, relay_handle, {:address_added, ip, 0}})
+      assert_receive {:enumerated, ^ip}, 500
+
+      assert {:messages, msgs} = Process.info(relay_pid, :messages)
+      assert {other_ref, :ignore_me} in msgs
+
+      send(relay_server, {:mock_event, relay_handle, :done})
+
+      assert [^ip] = Task.await(relay_task, 1_000)
+      assert_receive {:mock_backend, {:backend_cancel, ^relay_handle, 1}}, 500
       assert_clean_server!(relay_server)
     end
   end

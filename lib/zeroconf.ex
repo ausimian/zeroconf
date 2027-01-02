@@ -193,7 +193,7 @@ defmodule Zeroconf do
   @doc """
   Starts browsing DNS-SD services of `type`.
 
-  Delivers `{:zeroconf, ref, event}` messages to `:owner` (default `self()`).
+  Delivers `{ref, event}` messages to `:owner` (default `self()`).
   """
   @spec browse_services(server(), String.t(), keyword()) :: {:ok, ref()} | {:error, Error.t()}
   def browse_services(server, type, opts \\ []) do
@@ -203,7 +203,7 @@ defmodule Zeroconf do
   @doc """
   Starts browsing available DNS-SD service types.
 
-  Delivers `{:zeroconf, ref, event}` messages to `:owner` (default `self()`).
+  Delivers `{ref, event}` messages to `:owner` (default `self()`).
   """
   @spec browse_service_types(server(), keyword()) :: {:ok, ref()} | {:error, Error.t()}
   def browse_service_types(server, opts \\ []) do
@@ -213,7 +213,7 @@ defmodule Zeroconf do
   @doc """
   Starts browsing advertised domains (`type: :browse | :register`).
 
-  Delivers `{:zeroconf, ref, event}` messages to `:owner` (default `self()`).
+  Delivers `{ref, event}` messages to `:owner` (default `self()`).
   """
   @spec browse_domains(server(), keyword()) :: {:ok, ref()} | {:error, Error.t()}
   def browse_domains(server, opts \\ []) do
@@ -224,7 +224,7 @@ defmodule Zeroconf do
   Starts a continuous watch for DNS resource records matching `name` and
   `rr_type`.
 
-  Delivers `{:zeroconf, ref, event}` messages to `:owner` (default `self()`).
+  Delivers `{ref, event}` messages to `:owner` (default `self()`).
   """
   @spec watch_record(server(), String.t(), rr_type(), keyword()) ::
           {:ok, ref()} | {:error, Error.t()}

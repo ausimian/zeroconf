@@ -19,6 +19,15 @@ defmodule Zeroconf.ServerTest do
     pid
   end
 
+  defp refute_event(timeout \\ 100) do
+    receive do
+      {ref, _event} = msg when is_reference(ref) ->
+        flunk("Unexpected event message: #{inspect(msg)}")
+    after
+      timeout -> :ok
+    end
+  end
+
   describe "lifecycle" do
     test "validates backend and backend_opts on init" do
       Process.flag(:trap_exit, true)
@@ -68,7 +77,7 @@ defmodule Zeroconf.ServerTest do
         {:mock_stop, {:shutdown, disconnect_err}, [{:event, b_id, {:error, disconnect_err}}]}
       )
 
-      assert_receive {:zeroconf, ^ref, {:error, ^disconnect_err}}
+      assert_receive {^ref, {:error, ^disconnect_err}}
       assert_receive {:mock_backend, {:backend_terminate, {:shutdown, ^disconnect_err}}}
       assert_receive {:DOWN, ^mon, :process, ^server, {:shutdown, ^disconnect_err}}
     end
@@ -344,10 +353,10 @@ defmodule Zeroconf.ServerTest do
 
       inst = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 2}
       send(server, {:mock_event, b_id, {:service_added, inst}})
-      assert_receive {:zeroconf, ^ref, {:service_added, ^inst}}
+      assert_receive {^ref, {:service_added, ^inst}}
 
       send(server, {:mock_events, [{:event, b_id, :all_for_now}]})
-      assert_receive {:zeroconf, ^ref, :all_for_now}
+      assert_receive {^ref, :all_for_now}
 
       assert :ok = Server.cancel(server, ref)
       assert_receive {:mock_backend, {:backend_cancel, ^b_id, 1}}
@@ -355,7 +364,7 @@ defmodule Zeroconf.ServerTest do
       # Late backend event for cancelled handle is silently dropped
       send(server, {:mock_event, b_id, {:service_removed, inst}})
       _ = :sys.get_state(server)
-      refute_receive {:zeroconf, ^ref, _}
+      refute_receive {^ref, _}
     end
 
     test "supports browse_service_types, browse_domains, watch_record, and watch_host" do
@@ -364,25 +373,90 @@ defmodule Zeroconf.ServerTest do
       assert {:ok, r1} = Server.browse_service_types(server)
       assert_receive {:mock_backend, {:handle_allocated, :browse_service_types, id1}}
       send(server, {:mock_event, id1, {:service_type_added, "_http._tcp", "local", 0}})
-      assert_receive {:zeroconf, ^r1, {:service_type_added, "_http._tcp", "local", 0}}
+      assert_receive {^r1, {:service_type_added, "_http._tcp", "local", 0}}
 
       assert {:ok, r2} = Server.browse_domains(server, type: :register)
       assert_receive {:mock_backend, {:handle_allocated, :browse_domains, id2}}
       send(server, {:mock_event, id2, {:domain_added, "local", 0}})
-      assert_receive {:zeroconf, ^r2, {:domain_added, "local", 0}}
+      assert_receive {^r2, {:domain_added, "local", 0}}
 
       assert {:ok, r3} = Server.watch_record(server, "myalias.local", :txt)
       assert_receive {:mock_backend, {:handle_allocated, :watch_record, id3, _, _, _}}
       rec = %Record{name: "myalias.local", type: :txt, rdata: <<3, "k=v">>}
       send(server, {:mock_event, id3, {:record_added, rec}})
-      assert_receive {:zeroconf, ^r3, {:record_added, ^rec}}
+      assert_receive {^r3, {:record_added, ^rec}}
 
       assert {:ok, r4} = Server.watch_host(server, "myalias.local", family: :inet)
       assert_receive {:mock_backend, {:handle_allocated, :watch_host, id4, _, _}}
       send(server, {:mock_event, id4, {:address_added, {192, 168, 1, 50}, 4}})
-      assert_receive {:zeroconf, ^r4, {:address_added, {192, 168, 1, 50}, 4}}
+      assert_receive {^r4, {:address_added, {192, 168, 1, 50}, 4}}
 
       for ref <- [r1, r2, r3, r4], do: assert(:ok = Server.cancel(server, ref))
+    end
+
+    test "interleaves two concurrent subscriptions in one process and cancels independently" do
+      server = start_server()
+
+      assert {:ok, ref1} = Server.browse_services(server, "_http._tcp")
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id1}}
+
+      assert {:ok, ref2} = Server.browse_services(server, "_ssh._tcp")
+      assert_receive {:mock_backend, {:handle_allocated, :browse_services, id2}}
+
+      refute ref1 == ref2
+
+      inst1_a = %Instance{name: "Web A", type: "_http._tcp", domain: "local", interface_index: 1}
+      inst2_a = %Instance{name: "SSH A", type: "_ssh._tcp", domain: "local", interface_index: 1}
+      inst1_b = %Instance{name: "Web B", type: "_http._tcp", domain: "local", interface_index: 1}
+      inst2_b = %Instance{name: "SSH B", type: "_ssh._tcp", domain: "local", interface_index: 1}
+
+      send(
+        server,
+        {:mock_events,
+         [
+           {:event, id1, {:service_added, inst1_a}},
+           {:event, id2, {:service_added, inst2_a}},
+           {:event, id1, {:service_added, inst1_b}}
+         ]}
+      )
+
+      assert_receive {^ref1, {:service_added, ^inst1_a}}
+      assert_receive {^ref2, {:service_added, ^inst2_a}}
+      assert_receive {^ref1, {:service_added, ^inst1_b}}
+      assert_no_event_messages_in_mailbox()
+
+      # Cancelling ref1 drops future events for id1 while ref2 stays active.
+      assert :ok = Server.cancel(server, ref1)
+      assert_receive {:mock_backend, {:backend_cancel, ^id1, 1}}
+
+      send(
+        server,
+        {:mock_events,
+         [
+           {:event, id1, {:service_removed, inst1_a}},
+           {:event, id2, {:service_added, inst2_b}}
+         ]}
+      )
+
+      assert_receive {^ref2, {:service_added, ^inst2_b}}
+      _ = :sys.get_state(server)
+      refute_receive {^ref1, _}
+      assert_no_event_messages_in_mailbox()
+
+      assert :ok = Server.cancel(server, ref2)
+      assert_receive {:mock_backend, {:backend_cancel, ^id2, 1}}
+      assert_no_event_messages_in_mailbox()
+    end
+
+    defp assert_no_event_messages_in_mailbox do
+      {:messages, msgs} = Process.info(self(), :messages)
+      legacy_tag = :zeroconf
+
+      refute Enum.any?(msgs, fn
+               {r, _} when is_reference(r) -> true
+               {^legacy_tag, _, _} -> true
+               _ -> false
+             end)
     end
   end
 
@@ -519,7 +593,7 @@ defmodule Zeroconf.ServerTest do
 
       inst = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 1}
       send(server, {:mock_event, browse_id, {:service_added, inst}})
-      assert_receive {:zeroconf, ^browse_ref, {:service_added, ^inst}}
+      assert_receive {^browse_ref, {:service_added, ^inst}}
 
       assert :ok = Server.cancel(server, browse_ref)
       assert_receive {:mock_backend, {:backend_cancel, ^browse_id, 1}}
@@ -664,7 +738,7 @@ defmodule Zeroconf.ServerTest do
         {:mock_stop, {:disconnected, :eof}, [{:event, browse_id, {:error, disconnect_err}}]}
       )
 
-      assert_receive {:zeroconf, ^browse_ref, {:error, ^disconnect_err}}
+      assert_receive {^browse_ref, {:error, ^disconnect_err}}
       assert {:error, %Error{reason: :disconnected, detail: :eof}} = Task.await(t_addr, 1_000)
       assert {:error, %Error{reason: :disconnected, detail: :eof}} = Task.await(t_reg, 1_000)
       assert_receive {:DOWN, ^mon, :process, ^server, {:disconnected, :eof}}
@@ -1362,9 +1436,11 @@ defmodule Zeroconf.ServerTest do
       :sys.resume(server)
 
       assert {:ok, ref} = Task.await(browse_task, 1_000)
-      assert_receive {:zeroconf, ^ref, {:service_added, ^inst}}
-      assert_receive {:zeroconf, ^ref, {:error, ^disconnect_err}}
+      assert_receive {^ref, {:service_added, ^inst}}
+      assert_receive {^ref, {:error, ^disconnect_err}}
       assert_receive {:DOWN, ^mon, :process, ^server, {:disconnected, :eof}}
+      legacy_tag = :zeroconf
+      refute_receive {^legacy_tag, ^ref, _}
     end
 
     test "abandon_call cancels sync and async watch handles and suppresses buffered events" do
@@ -1387,7 +1463,7 @@ defmodule Zeroconf.ServerTest do
 
       # Sync with server so MockBackend's scheduled {:address_added, ...} is processed while provisional.
       _ = :sys.get_state(sync_server)
-      refute_receive {:zeroconf, _, _}
+      refute_event()
 
       # Caller timed out before acking -> abandon_call cancels handle and discards buffered events.
       assert :ok = Server.abandon_call(sync_server, sync_token)
@@ -1401,7 +1477,7 @@ defmodule Zeroconf.ServerTest do
       assert sync_state.provisional_handoffs == %{}
       assert sync_state.provisional_monitors == %{}
       assert MapSet.size(sync_state.backend_state.active) == 0
-      refute_receive {:zeroconf, _, _}
+      refute_event()
 
       # 2. Async pending watch: abandon_call arrives BEFORE pending_reply -> cancel_pending + cancel late handle.
       async_server = start_server(pending_ops: [:watch_host])
@@ -1440,7 +1516,7 @@ defmodule Zeroconf.ServerTest do
       assert_receive {^tag2, {:zeroconf_handoff, ^tok_after, {:ok, _ref}}}
 
       _ = :sys.get_state(async_server)
-      refute_receive {:zeroconf, _, _}
+      refute_event()
 
       assert :ok = Server.abandon_call(async_server, tok_after)
       assert_receive {:mock_backend, {:backend_cancel, "/watch/late-2", 1}}
@@ -1453,7 +1529,7 @@ defmodule Zeroconf.ServerTest do
       assert async_state.abandoned_pending == %{}
       assert async_state.provisional_handoffs == %{}
       assert async_state.provisional_monitors == %{}
-      refute_receive {:zeroconf, _, _}
+      refute_event()
     end
 
     test "handles timeout and caller death cleanly when backend omits optional cancel_pending/2" do
@@ -1548,7 +1624,7 @@ defmodule Zeroconf.ServerTest do
             end
 
           send(server, {:mock_terminal_event, id, {:error, err}})
-          assert_receive {:zeroconf, ^ref, {:error, ^err}}
+          assert_receive {^ref, {:error, ^err}}
 
           state = :sys.get_state(server)
           assert state.registry.refs == %{}
@@ -1580,7 +1656,7 @@ defmodule Zeroconf.ServerTest do
         assert {:ok, failing_ref} = Server.browse_services(server, "_fail._tcp")
         assert_receive {:mock_backend, {:handle_allocated, :browse_services, failing_id}}
         send(server, {:mock_terminal_event, failing_id, {:error, err}})
-        assert_receive {:zeroconf, ^failing_ref, {:error, ^err}}
+        assert_receive {^failing_ref, {:error, ^err}}
       end
 
       state = :sys.get_state(server)
@@ -1592,7 +1668,7 @@ defmodule Zeroconf.ServerTest do
 
       inst = %Instance{name: "Alive", type: "_live._tcp", domain: "local", interface_index: 0}
       send(server, {:mock_event, live_id, {:service_added, inst}})
-      assert_receive {:zeroconf, ^live_ref, {:service_added, ^inst}}
+      assert_receive {^live_ref, {:service_added, ^inst}}
 
       assert :ok = Zeroconf.cancel(server, live_ref)
       assert_receive {:mock_backend, {:backend_cancel, ^live_id, 1}}
@@ -1608,7 +1684,7 @@ defmodule Zeroconf.ServerTest do
         spawn(fn ->
           loop = fn loop ->
             receive do
-              {:zeroconf, _, _} = msg ->
+              {r, _} = msg when is_reference(r) ->
                 send(test_pid, {:owner_received, msg})
                 loop.(loop)
             end
@@ -1625,7 +1701,7 @@ defmodule Zeroconf.ServerTest do
 
       err = Error.new(:daemon_error, :bad_subtype)
       send(server, {:mock_terminal_event, id1, {:error, err}})
-      assert_receive {:owner_received, {:zeroconf, ^ref1, {:error, ^err}}}
+      assert_receive {:owner_received, {^ref1, {:error, ^err}}}
 
       state = :sys.get_state(server)
       refute Map.has_key?(state.registry.refs, ref1)
@@ -1641,7 +1717,7 @@ defmodule Zeroconf.ServerTest do
       # Handle 2 still receives events normally.
       inst = %Instance{name: "SSH", type: "_ssh._tcp", domain: "local", interface_index: 1}
       send(server, {:mock_event, id2, {:service_added, inst}})
-      assert_receive {:owner_received, {:zeroconf, ^ref2, {:service_added, ^inst}}}
+      assert_receive {:owner_received, {^ref2, {:service_added, ^inst}}}
 
       # When owner exits, only handle 2 is cancelled via backend.cancel/2.
       Process.exit(owner, :kill)
@@ -1681,11 +1757,11 @@ defmodule Zeroconf.ServerTest do
       send(server, {:mock_terminal_event, id, {:error, err}})
       send(server, {:mock_event, id, :all_for_now})
 
-      assert_receive {:zeroconf, ^ref, {:service_added, ^inst}}
-      assert_receive {:zeroconf, ^ref, {:error, ^err}}
+      assert_receive {^ref, {:service_added, ^inst}}
+      assert_receive {^ref, {:error, ^err}}
 
       _ = :sys.get_state(server)
-      refute_receive {:zeroconf, ^ref, _}
+      refute_receive {^ref, _}
       refute_receive {:mock_backend, {:backend_cancel, ^id, _}}
 
       assert {:error, :not_found} = Zeroconf.cancel(server, ref)
@@ -1708,8 +1784,8 @@ defmodule Zeroconf.ServerTest do
       send(server, {:mock_event, 1, {:error, recoverable_err}})
       send(server, {:mock_event, 2, {:error, recoverable_err}})
 
-      assert_receive {:zeroconf, ^svc_ref, {:error, ^recoverable_err}}
-      assert_receive {:zeroconf, ^rec_ref, {:error, ^recoverable_err}}
+      assert_receive {^svc_ref, {:error, ^recoverable_err}}
+      assert_receive {^rec_ref, {:error, ^recoverable_err}}
 
       # Handles remain tracked and usable for updates and subsequent events.
       state = :sys.get_state(server)
@@ -1761,8 +1837,8 @@ defmodule Zeroconf.ServerTest do
 
       assert {:ok, ref} = Task.await(browse_task, 1_000)
 
-      assert_receive {:zeroconf, ^ref, {:service_added, ^inst}}
-      assert_receive {:zeroconf, ^ref, {:error, ^err}}
+      assert_receive {^ref, {:service_added, ^inst}}
+      assert_receive {^ref, {:error, ^err}}
 
       state = :sys.get_state(server)
       assert state.registry.refs == %{}
@@ -1771,7 +1847,9 @@ defmodule Zeroconf.ServerTest do
       assert state.registry.monitors == %{}
       assert state.provisional_handoffs == %{}
       assert state.provisional_monitors == %{}
-      refute_receive {:zeroconf, ^ref, _}
+      refute_receive {^ref, _}
+      legacy_tag = :zeroconf
+      refute_receive {^legacy_tag, ^ref, _}
       refute_receive {:mock_backend, {:backend_cancel, "/browse/prov-term", _}}
 
       assert {:error, :not_found} = Zeroconf.cancel(server, ref)
@@ -1801,7 +1879,7 @@ defmodule Zeroconf.ServerTest do
       assert pre_abandon.registry.refs == %{}
       assert pre_abandon.registry.monitors == %{}
       assert map_size(pre_abandon.provisional_handoffs) == 1
-      refute_receive {:zeroconf, ^ref, _}
+      refute_receive {^ref, _}
 
       # Caller abandons -> provisional entry cleared, zero messages delivered, no backend.cancel/2.
       assert :ok = Server.abandon_call(sync_server, call_token)
@@ -1811,7 +1889,7 @@ defmodule Zeroconf.ServerTest do
       assert post_abandon.registry.monitors == %{}
       assert post_abandon.provisional_handoffs == %{}
       assert post_abandon.provisional_monitors == %{}
-      refute_receive {:zeroconf, ^ref, _}
+      refute_receive {^ref, _}
       refute_receive {:mock_backend, {:backend_cancel, ^sync_id, _}}
 
       # 2. Distinct caller crashes without acking after terminal event already retired the handle.
@@ -1845,7 +1923,7 @@ defmodule Zeroconf.ServerTest do
       assert post_crash.registry.monitors == %{}
       assert post_crash.provisional_handoffs == %{}
       assert post_crash.provisional_monitors == %{}
-      refute_receive {:zeroconf, _, _}
+      refute_event()
       refute_receive {:mock_backend, {:backend_cancel, ^crash_id, _}}
     end
 
@@ -1885,9 +1963,11 @@ defmodule Zeroconf.ServerTest do
       :sys.resume(server)
 
       assert {:ok, prov_ref} = Task.await(browse_task, 1_000)
-      assert_receive {:zeroconf, ^active_ref, {:error, ^disconnect_err}}
-      assert_receive {:zeroconf, ^prov_ref, {:error, ^disconnect_err}}
+      assert_receive {^active_ref, {:error, ^disconnect_err}}
+      assert_receive {^prov_ref, {:error, ^disconnect_err}}
       assert_receive {:DOWN, ^mon, :process, ^server, {:disconnected, :eof}}
+      legacy_tag = :zeroconf
+      refute_receive {^legacy_tag, _, _}
     end
 
     test "batched pending completion + terminal failure skips backend.cancel/2 for timed-out caller, dead caller, and dead explicit owner" do
@@ -2143,8 +2223,8 @@ defmodule Zeroconf.ServerTest do
       assert {:ok, ref_h} = Task.await(t_handle, 1_000)
       assert {:ok, ref_s, ^svc} = Task.await(t_svc, 1_000)
 
-      assert_receive {:zeroconf, ^ref_h, {:error, ^err1}}
-      assert_receive {:zeroconf, ^ref_s, {:error, ^err1}}
+      assert_receive {^ref_h, {:error, ^err1}}
+      assert_receive {^ref_s, {:error, ^err1}}
 
       # Wait for :ack_handoff casts to complete and verify zero refs, zero monitors, zero cancels.
       wait_until(fn ->
@@ -2160,8 +2240,8 @@ defmodule Zeroconf.ServerTest do
       assert {:monitors, []} = Process.info(server, :monitors)
       assert state.backend_state.cancelled == []
 
-      refute_receive {:zeroconf, ^ref_h, _}
-      refute_receive {:zeroconf, ^ref_s, _}
+      refute_receive {^ref_h, _}
+      refute_receive {^ref_s, _}
       assert {:error, :not_found} = Zeroconf.cancel(server, ref_h)
       assert {:error, :not_found} = Zeroconf.cancel(server, ref_s)
       refute_receive {:mock_backend, {:backend_cancel, _, _}}
@@ -2184,15 +2264,15 @@ defmodule Zeroconf.ServerTest do
           send(test_pid, {:direct_svc_ref, d_ref_s})
 
           receive do
-            {:zeroconf, ^d_ref_h, {:error, ^err1}} -> send(test_pid, :got_direct_h_err)
+            {^d_ref_h, {:error, ^err1}} -> send(test_pid, :got_direct_h_err)
           end
 
           receive do
-            {:zeroconf, ^d_ref_s, {:error, ^err1}} -> send(test_pid, :got_direct_s_err)
+            {^d_ref_s, {:error, ^err1}} -> send(test_pid, :got_direct_s_err)
           end
 
           receive do
-            {:zeroconf, _, _} = extra -> send(test_pid, {:unexpected_extra, extra})
+            {r, _} = extra when is_reference(r) -> send(test_pid, {:unexpected_extra, extra})
           after
             50 -> send(test_pid, :direct_done)
           end

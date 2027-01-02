@@ -72,7 +72,7 @@ lib/zeroconf/
     - No leaked refs or monitors after all owners exit or cancel.
     - `backend.cancel/2` is invoked **at most once** per handle (no
       double-cancel race between `cancel/2` and `:DOWN`).
-    - No `{:zeroconf, ref, ...}` message is routed after `cancel/2` returns
+    - No `{ref, ...}` message is routed after `cancel/2` returns
       `:ok`.
     - Cancelling an unknown or already-cancelled ref returns
       `{:error, :not_found}` without mutating state.
